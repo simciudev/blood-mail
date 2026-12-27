@@ -33,6 +33,8 @@ jobs:
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Fetch dependencies
+        run: blood pkg fetch
       - name: Check
         run: blood check --frozen
       - name: Test
