@@ -127,3 +127,29 @@ test "classic Outlook gets the theme width around the fluid content table" {
     assert body.html.split("Only once").len() == 2
     assert body.text == "Only once"
 }
+
+test "blocks avoid what classic Outlook ignores" {
+    let html = page([button("Go", "https://a.co"), divider(), code("123"), list(["one"])], theme: Theme { border: "#b00d1a" })?.html
+    assert html.contains("mso-padding-alt:12px 20px;\"><a class=\"m-button\"")
+    assert html.contains("mso-padding-alt:0;font-family:-apple-system,")
+    assert !html.contains("<hr")
+    assert html.contains("border-top:1px solid #b00d1a;")
+    assert html.contains("bgcolor=\"#f4f4f2\" style=\"padding:16px 20px;")
+    assert html.contains("<ul class=\"m-text\" style=\"margin:0 0 0 25px;padding:0;")
+}
+
+test "a picture is never wider than the page" {
+    let wide = page([image("https://a.co/x.png", "X", 1200)])?.html
+    assert wide.contains("width=\"560\" style=\"display:block;width:100%;max-width:560px;")
+    let small = page([image("https://a.co/x.png", "X", 120)])?.html
+    assert small.contains("width=\"120\" style=\"display:block;width:100%;max-width:120px;")
+}
+
+test "dark colors reach Outlook in a style sheet of their own" {
+    let html = page([text("x")], theme: Theme { dark_text: "#abcdef" })?.html
+    let sheets = html.split("<style>")
+    assert sheets.len() == 3
+    assert sheets[1].contains("\n.m-text{color:#abcdef!important;}") && !sheets[1].contains("data-ogs")
+    assert sheets[2].contains("[data-ogsc] .m-text{color:#abcdef!important;}")
+    assert sheets[2].contains("[data-ogsb] .m-page{background:#131315!important;}")
+}
