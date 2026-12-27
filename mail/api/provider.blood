@@ -184,6 +184,9 @@ pub fn Provider.check(p: Provider, m: mail.Message) fails { mail.Error } {
             if !std.text.is_ascii_alnum(c) && c != '-' { fail refused("resource", "expected a resource name or account ID") }
         }
     }
+    if p.kind is .Azure && !m.from.name.is_empty() {
+        fail refused("from", "use a bare address and configure the display name in Azure")
+    }
     let s = p.support()
     let name = p.name()
     if m.reply_to.len() > s.reply_to { fail refused("reply_to", "can hold ${s.reply_to} address at $name") }

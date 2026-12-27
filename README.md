@@ -48,7 +48,7 @@ All of them send HTML, plain text, attachments, cc, bcc and reply-to. If a messa
 
 The four APIs above SMTP are unreleased. The v0.1.0 examples below use the original 11. For the new APIs, use matching packages from this revision. Supply current access tokens from your application and refresh them there.
 
-- Azure takes the resource name alone and a Microsoft Entra access token for Communication Services. Configure the sender name in Azure. The receipt ID tracks the send operation.
+- Azure takes the resource name alone and a Microsoft Entra access token for Communication Services. Use a bare sender address and configure its display name in Azure. The receipt ID tracks the send operation.
 - Cloudflare needs an account ID and an Email Sending Write token. Check recipient outcomes before retrying an `Unknown` result.
 - Gmail needs a user token with `gmail.send`. Graph uses delegated `Mail.Send` with `/me/sendMail` and returns an empty receipt ID on acceptance.
 - Gmail and Graph extract recipients from the submitted MIME, including Bcc. Use the normal `mail.encode` for direct delivery to keep Bcc private.

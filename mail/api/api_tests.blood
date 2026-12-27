@@ -52,7 +52,9 @@ fn yes(p: Provider) -> str {
 fn sent(p: Provider, status: u16, body: str) -> Result<mail.Receipt, mail.Error>
     needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } {
     http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) }))
-    try deliver(p, sample())
+    let m = sample()
+    if p.kind is .Azure { m.from = mail.Address.new("hi@acme.com") }
+    try deliver(p, m)
 }
 
 /// What a broken exchange comes to.
@@ -65,7 +67,7 @@ fn broke(move kind: http.RequestError) -> Result<mail.Receipt, mail.Error>
 test "sends to each provider and reads its id" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for p in everyone() {
-            let receipt = sent(p, 200, yes(p))?
+            let receipt = sent(p, if p.kind is .Graph | .Azure { 202 } else { 200 }, yes(p))?
             assert receipt.provider == p.name()
             if !(p.kind is .Graph | .MailerSend | .SendGrid) { assert receipt.id == "m-1" }
         }
@@ -254,6 +256,7 @@ test "Azure and Cloudflare encode addresses and files" {
     let c = cloudflare_body(m)
     assert c.contains("\"reply_to\":{\"address\":\"help@example.com\"}")
     assert c.contains("\"disposition\":\"attachment\"")
+    assert (try azure("acme", "KEY").check(m)) is .Err(.Invalid { field: "from", .. })
     assert (try azure("bad.example", "KEY").check(m)) is .Err(.Invalid { .. })
     assert (try cloudflare("../", "KEY").check(m)) is .Err(.Invalid { .. })
 }
@@ -263,6 +266,8 @@ test "partial Cloudflare delivery cannot trigger a backup" {
         let p = cloudflare("account", "KEY")
         assert sent(p, 200, "{\"success\":true,\"result\":{\"permanent_bounces\":[\"a@example.com\"]}}") is .Err(.Unknown { .. })
         assert sent(p, 200, "{\"success\":false}") is .Err(.Rejected { .. })
+        assert sent(p, 200, "{\"success\":1,\"result\":{\"message_id\":\"bad\"}}") is .Err(.Unknown { .. })
+        assert sent(graph("KEY"), 200, "<html>") is .Err(.Unknown { .. })
         assert sent(graph("KEY"), 202, "")?.id.is_empty()
         assert sent(azure("acme", "KEY"), 202, "{\"id\":\"op\"}")?.id == "op"
     }

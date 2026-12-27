@@ -191,8 +191,12 @@ priv fn read_answer(p: Provider, r: http.ClientResponse) -> mail.Receipt fails {
     if !r.is_ok() { fail refusal(p, r.status, r.bytes(), r.retry_after_secs()) }
     let v = std.json.Value.parse_bytes(r.bytes()) ?? .Null
     let id: str = match p.kind {
-        .Graph => ""
+        .Graph => {
+            if r.status != 202 { fail unclear(p) }
+            ""
+        }
         .Azure | .Gmail => {
+            if p.kind is .Azure && r.status != 202 { fail unclear(p) }
             let id = string_at(v, "id")
             if id.is_empty() { fail unclear(p) }
             id
@@ -200,6 +204,7 @@ priv fn read_answer(p: Provider, r: http.ClientResponse) -> mail.Receipt fails {
         .Cloudflare => {
             let .Some(ok) = v.get_view("success") else { fail unclear(p) }
             if ok.as_bool() == .Some(false) { fail refused_inside(p, r) }
+            if ok.as_bool() != .Some(true) { fail unclear(p) }
             let .Some(result) = v.get_view("result") else { fail unclear(p) }
             for key in ["permanent_bounces", "suppressed_recipients"] {
                 if result.get_view(key) is .Some(list) {
