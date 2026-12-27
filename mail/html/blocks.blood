@@ -75,7 +75,7 @@ pub fn page(blocks: Vec<Block>, options: PageOptions = PageOptions {}) -> mail.B
     }
     out.push("<table role=\"presentation\" class=\"m-page\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"table-layout:fixed;background:${theme.background};\">\n")
     out.push("<tr><td align=\"center\" style=\"padding:32px 20px;\">\n")
-    // Classic Outlook ignores max-width. Only its Word renderer needs a fixed outer table.
+    // Classic Outlook needs a fixed-width table because it ignores CSS max-width.
     out.push("<!--[if mso]><table role=\"presentation\" align=\"center\" width=\"${theme.width}\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td><![endif]-->\n")
     out.push("<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"table-layout:fixed;max-width:${theme.width}px;\">\n")
     let words: Vec<str> = []
