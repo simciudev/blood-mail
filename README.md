@@ -114,13 +114,31 @@ To change provider, change the one line that starts with `let provider`. `send_w
 |---|---|
 | `heading(text)`, `text(text)`, `note(text)` | A title, a paragraph, small print |
 | `button(label, url)`, `link(label, url)` | A button, a link |
-| `image(src, alt, width)` | A picture |
+| `image(src, alt, width)` | A picture, never wider than the text |
 | `list(items)` | A bulleted list |
 | `code(text)` | A large one-time code |
 | `divider()` | A line |
 | `raw(html)`, `embed(body)` | Your own HTML, a filled template |
 
 Change colors, font and width with `page([...], theme: mail.html.Theme { button: "#b00d1a" })`.
+
+<details>
+<summary><b>Where the blocks were tested</b></summary>
+
+Every block was sent through real mail apps with [Unspam](https://unspam.email/email-preview) in December 2026.
+
+| Mail app | Result |
+|---|---|
+| Outlook 2007, 2010, 2013 | Good. Square corners |
+| Outlook 2003, Windows Live Mail 2012 | Readable. Content is as wide as the window, with square corners |
+| Windows 10 Mail, light and dark | Good. Square corners, and the button's label is underlined |
+| iCloud, Android 9, Thunderbird, eM Client, Postbox, Zimbra Desktop | Good |
+| Mailbird and Zoho, light and dark | Good. In dark mode they pick some colors themselves |
+| Roundcube, Onet, o2, Seznam | Good |
+
+Not tested yet: Gmail, Apple Mail, Yahoo, Outlook.com, the Outlook phone apps, new Outlook, and classic Outlook 2016 or later with HTML. There are dark mode rules for Outlook.com and the Outlook phone apps, but nobody has seen them work there. The font of buttons and the indent of lists changed after this test, to fix how Outlook 2007 to 2013 showed them.
+
+</details>
 
 **Your own HTML with fields:**
 

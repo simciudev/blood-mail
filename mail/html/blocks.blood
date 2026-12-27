@@ -65,9 +65,11 @@ pub fn page(blocks: Vec<Block>, options: PageOptions = PageOptions {}) -> mail.B
     if blocks.is_empty() { fail bad("html", "has no blocks") }
     for b in blocks { check_block(b)? }
 
-    let out: str = "<!DOCTYPE html>\n<html lang=\"${theme.lang}\">\n<head>\n"
+    let out: str = "<!DOCTYPE html>\n<html lang=\"${theme.lang}\" xmlns:o=\"urn:schemas-microsoft-com:office:office\">\n<head>\n"
     out.push("<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
     out.push("<meta name=\"color-scheme\" content=\"light dark\">\n<meta name=\"supported-color-schemes\" content=\"light dark\">\n")
+    // Without this, classic Outlook scales text but not pixel widths on high-DPI screens.
+    out.push("<!--[if mso]><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml><![endif]-->\n")
     out.push(dark_style(theme))
     out.push("</head>\n<body class=\"m-page\" style=\"margin:0;padding:0;background:${theme.background};\">\n")
     if !preview.is_empty() {
@@ -139,17 +141,25 @@ priv fn block_html(b: Block, t: Theme) -> str {
         .Heading(s) => "<h1 class=\"m-text\" style=\"margin:0;font-size:22px;line-height:30px;font-weight:500;color:${t.text};\">${lines(s)}</h1>"
         .Text(s) => "<p class=\"m-text\" style=\"margin:0;font-size:16px;line-height:25px;color:${t.text};\">${lines(s)}</p>"
         .Note(s) => "<p class=\"m-muted\" style=\"margin:0;font-size:13px;line-height:20px;color:${t.muted};\">${lines(s)}</p>"
-        .Button { label, url } => "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td class=\"m-button\" bgcolor=\"${t.button}\" style=\"border-radius:10px;background:${t.button};\"><a class=\"m-button\" href=\"${html.escape_attr(url)}\" style=\"display:inline-block;padding:12px 20px;font-size:16px;line-height:20px;font-weight:500;color:${t.button_text};text-decoration:none;border-radius:10px;\">${html.escape_text(label)}</a></td></tr></table>"
+        // Classic Outlook ignores padding on a link, so there the cell has it instead. It also does not
+        // pass the font on to a table inside a cell.
+        .Button { label, url } => "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td class=\"m-button\" bgcolor=\"${t.button}\" style=\"border-radius:10px;background:${t.button};mso-padding-alt:12px 20px;\"><a class=\"m-button\" href=\"${html.escape_attr(url)}\" style=\"display:inline-block;padding:12px 20px;mso-padding-alt:0;font-family:${t.font};font-size:16px;line-height:20px;font-weight:500;color:${t.button_text};text-decoration:none;border-radius:10px;\">${html.escape_text(label)}</a></td></tr></table>"
         .Link { label, url } => "<a class=\"m-text\" href=\"${html.escape_attr(url)}\" style=\"font-size:16px;line-height:25px;color:${t.text};text-decoration:underline;\">${html.escape_text(label)}</a>"
-        .Image { src, alt, width } => "<img src=\"${html.escape_attr(src)}\" alt=\"${html.escape_attr(alt)}\" width=\"$width\" style=\"display:block;width:100%;max-width:${width}px;height:auto;border:0;\">"
+        .Image { src, alt, width } => {
+            // Classic Outlook sizes a picture by its attribute alone, so a wide one would stretch the page.
+            let shown = std.num.min<u32>(width, t.width)
+            "<img src=\"${html.escape_attr(src)}\" alt=\"${html.escape_attr(alt)}\" width=\"$shown\" style=\"display:block;width:100%;max-width:${shown}px;height:auto;border:0;\">"
+        }
         .List(items) => {
-            let out: str = "<ul class=\"m-text\" style=\"margin:0;padding:0 0 0 20px;font-size:16px;line-height:25px;color:${t.text};\">"
+            // Classic Outlook ignores the padding of a list, and puts bullets 24px left of the words.
+            let out: str = "<ul class=\"m-text\" style=\"margin:0 0 0 25px;padding:0;font-size:16px;line-height:25px;color:${t.text};\">"
             for item in items { out.push("<li>${lines(item)}</li>") }
             out.push("</ul>")
             out
         }
-        .Code(s) => "<p class=\"m-text m-surface\" style=\"margin:0;padding:16px 20px;background:${t.surface};border-radius:10px;font-family:Menlo, Consolas, monospace;font-size:24px;line-height:32px;color:${t.text};\">${lines(s)}</p>"
-        .Divider => "<hr class=\"m-border\" style=\"margin:0;border:0;border-top:1px solid ${t.border};\">"
+        .Code(s) => "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td class=\"m-text m-surface\" bgcolor=\"${t.surface}\" style=\"padding:16px 20px;background:${t.surface};border-radius:10px;font-family:Menlo, Consolas, monospace;font-size:24px;line-height:32px;color:${t.text};\">${lines(s)}</td></tr></table>"
+        // Classic Outlook draws an <hr> in grey, whatever its color.
+        .Divider => "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td class=\"m-border\" style=\"border-top:1px solid ${t.border};font-size:1px;line-height:1px;\">&nbsp;</td></tr></table>"
         .Raw { html, .. } => html.clone()
     }
 }
@@ -168,6 +178,26 @@ priv fn block_text(b: Block) -> str {
 /// Escaped, with line breaks kept.
 priv fn lines(s: str) -> str { html.escape_text(s).replace("\r\n", "\n").replace("\n", "<br>") }
 
+/// Outlook.com and the Outlook phone apps mark what they darken with `data-ogsc` (colors) and
+/// `data-ogsb` (backgrounds). Those rules are a sheet of their own, so that a mail app that
+/// refuses them keeps the first one.
 priv fn dark_style(t: Theme) -> str {
-    "<style>\n:root{color-scheme:light dark;}\n@media (prefers-color-scheme:dark){\n.m-page{background:${t.dark_background}!important;}\n.m-text{color:${t.dark_text}!important;}\n.m-muted{color:${t.dark_muted}!important;}\n.m-surface{background:${t.dark_surface}!important;}\n.m-border{border-top-color:${t.dark_border}!important;}\n.m-button{background:${t.dark_button}!important;color:${t.dark_button_text}!important;}\n}\n</style>\n"
+    let out: str = "<style>\n:root{color-scheme:light dark;}\n@media (prefers-color-scheme:dark){\n"
+    out.push(dark_rules(t, "", ""))
+    out.push("}\n</style>\n<style>\n")
+    out.push(dark_rules(t, "[data-ogsc] ", "[data-ogsb] "))
+    out.push("</style>\n")
+    out
+}
+
+priv fn dark_rules(t: Theme, color: str, back: str) -> str {
+    let out: str = ""
+    out.push("${back}.m-page{background:${t.dark_background}!important;}\n")
+    out.push("${color}.m-text{color:${t.dark_text}!important;}\n")
+    out.push("${color}.m-muted{color:${t.dark_muted}!important;}\n")
+    out.push("${back}.m-surface{background:${t.dark_surface}!important;}\n")
+    out.push("${color}.m-border{border-top-color:${t.dark_border}!important;}\n")
+    out.push("${back}.m-button{background:${t.dark_button}!important;}\n")
+    out.push("${color}.m-button{color:${t.dark_button_text}!important;}\n")
+    out
 }
