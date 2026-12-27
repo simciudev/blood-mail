@@ -51,7 +51,12 @@ fn yes(p: Provider) -> str {
 /// What sending through `p` comes to when the provider answers so.
 fn sent(p: Provider, status: u16, body: str) -> Result<mail.Receipt, mail.Error>
     needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } {
-    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) }))
+    let headers = http.ClientHeaders.new()
+    // MailerSend leaves the id out when it sent nothing.
+    if p.kind is .MailerSend | .SendGrid && !body.contains("ALL_SUPPRESSED") {
+        headers.set("X-Message-Id", "m-1") ?? ()
+    }
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers: move headers, body: std.bytes.of_str(body) }))
     let m = sample()
     if p.kind is .Azure { m.from = mail.Address.new("hi@acme.com") }
     try deliver(p, m)
@@ -67,9 +72,9 @@ fn broke(move kind: http.RequestError) -> Result<mail.Receipt, mail.Error>
 test "sends to each provider and reads its id" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for p in everyone() {
-            let receipt = sent(p, if p.kind is .Graph | .Azure { 202 } else { 200 }, yes(p))?
+            let receipt = sent(p, if p.kind is .Graph | .Azure | .MailerSend | .SendGrid { 202 } else { 200 }, yes(p))?
             assert receipt.provider == p.name()
-            if !(p.kind is .Graph | .MailerSend | .SendGrid) { assert receipt.id == "m-1" }
+            if !(p.kind is .Graph) { assert receipt.id == "m-1" }
         }
     }
 }
@@ -270,5 +275,54 @@ test "partial Cloudflare delivery cannot trigger a backup" {
         assert sent(graph("KEY"), 200, "<html>") is .Err(.Unknown { .. })
         assert sent(graph("KEY"), 202, "")?.id.is_empty()
         assert sent(azure("acme", "KEY"), 202, "{\"id\":\"op\"}")?.id == "op"
+    }
+}
+
+test "only a clear yes counts as sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for p in everyone() {
+            if p.kind is .Graph { continue }
+            assert sent(p, 200, "{}") is .Err(.Unknown { .. })
+            assert sent(p, 200, "<html>") is .Err(.Unknown { .. })
+        }
+        assert sent(mailjet("KEY", "S"), 200, "{\"Messages\":[{}]}") is .Err(.Unknown { .. })
+        assert sent(mailtrap("KEY"), 200, "{\"success\":true,\"message_ids\":[]}") is .Err(.Unknown { .. })
+        assert sent(postmark("KEY"), 200, "{\"MessageID\":\"m-1\"}") is .Err(.Unknown { .. })
+        assert sent(postmark("KEY"), 200, "{\"ErrorCode\":0}") is .Err(.Unknown { .. })
+        assert sent(sendgrid("KEY"), 202, "")?.id == "m-1"
+    }
+}
+
+test "scheduled messages count as sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert sent(smtp2go("KEY"), 200, "{\"data\":{\"schedule_id\":\"s-1\"}}")?.id == "s-1"
+        assert sent(brevo("KEY"), 202, "{\"messageId\":\"m-1\"}")?.id == "m-1"
+        assert sent(brevo("KEY"), 202, "")?.id.is_empty()
+    }
+}
+
+test "a backup stays out of unclear, partial and suppressed sends" {
+    let some = "{\"warnings\":[{\"type\":\"OTHER\"},{\"type\":\"SOME_SUPPRESSED\"}]}"
+    let all = "{\"warnings\":[{\"type\":\"ALL_SUPPRESSED\"}]}"
+    let mixed = "{\"data\":{\"succeeded\":1,\"failed\":1,\"email_id\":\"e-1\"}}"
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert sent(mailersend("KEY"), 202, some) is .Err(.Unknown { .. })
+        assert sent(mailersend("KEY"), 202, all) is .Err(.Invalid { field: "to", .. })
+        assert sent(smtp2go("KEY"), 200, mixed) is .Err(.Unknown { .. })
+    }
+    let cases: Vec<(Provider, u16, str)> = [
+        (mailersend("KEY"), 202, some),
+        (mailersend("KEY"), 202, all),
+        (smtp2go("KEY"), 200, mixed),
+        (smtp2go("KEY"), 200, "{\"data\":{\"schedule_id\":\"s-1\"}}"),
+        (mailjet("KEY", "S"), 200, "{\"Messages\":[{}]}"),
+        (resend("KEY"), 200, "{}"),
+    ]
+    for one in cases {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, Api(one.0), Backup(postmark("KEY")) } {
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: one.1, body: std.bytes.of_str(one.2) }))
+            let _ = try mail.Mailer.send(sample())
+            assert http.ClientStubCtrl.request_count() == 1
+        }
     }
 }

@@ -12,8 +12,8 @@ pub enum Error {
     Rejected { status: u16, detail: str }
     /// It was not sent, and trying again may work. `retry_after_ms` is 0 when nobody said.
     Unavailable { detail: str, retry_after_ms: u64 }
-    /// The answer was lost, so the message **may have been sent**. Sending again can deliver it
-    /// twice.
+    /// The answer was lost, unclear, or good for only some recipients, so the message **may have
+    /// been sent**. Sending again can deliver it twice.
     Unknown { detail: str }
 }
 

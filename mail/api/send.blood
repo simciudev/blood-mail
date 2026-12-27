@@ -217,37 +217,61 @@ priv fn read_answer(p: Provider, r: http.ClientResponse) -> mail.Receipt fails {
             if id.is_empty() { fail unclear(p) }
             id
         }
-        .Brevo => string_at(v, "messageId")
-        .MailerSend => r.header("x-message-id") ?? ""
-        .SendGrid => r.header("X-Message-Id") ?? ""
-        .Ses => string_at(v, "MessageId")
-        .Resend | .MailPace => string_at(v, "id")
-        .ZeptoMail => string_at(v, "request_id")
+        // A 202 means scheduled, and Brevo does not promise an id with it.
+        .Brevo => if r.status == 202 { string_at(v, "messageId") } else { required(p, v, "messageId")? }
+        .MailerSend => {
+            if r.status != 202 { fail unclear(p) }
+            if warned(v, "ALL_SUPPRESSED") {
+                // Not `Rejected`, because a backup would then write to people who opted out.
+                fail mail.Error.Invalid { field: "to", reason: "mailersend suppresses every recipient" }
+            }
+            if warned(v, "SOME_SUPPRESSED") {
+                fail mail.Error.Unknown("mailersend suppressed some recipients, others may have received mail")
+            }
+            let id = r.header("x-message-id") ?? ""
+            if id.is_empty() { fail unclear(p) }
+            id
+        }
+        .SendGrid => {
+            if r.status != 202 { fail unclear(p) }
+            r.header("X-Message-Id") ?? ""
+        }
+        .Ses => required(p, v, "MessageId")?
+        .Resend | .MailPace => required(p, v, "id")?
+        .ZeptoMail => required(p, v, "request_id")?
         // The rest can say no with a 200.
         .Postmark => {
-            if number_at(v, "ErrorCode") != 0 { fail refused_inside(p, r) }
-            string_at(v, "MessageID")
+            let .Some(code) = v.get_view("ErrorCode") else { fail unclear(p) }
+            let .Some(code) = code.as_u64() else { fail unclear(p) }
+            if code != 0 { fail refused_inside(p, r) }
+            required(p, v, "MessageID")?
         }
         .Mailtrap => {
-            if v.get_view("success") is .Some(ok) {
-                if ok.as_bool() == .Some(false) { fail refused_inside(p, r) }
-            }
-            match v.get_view("message_ids") {
-                .Some(ids) => match ids.at_view(0) { .Some(first) => first.as_str() ?? "", .None => "" }
-                .None => ""
-            }
+            let .Some(ok) = v.get_view("success") else { fail unclear(p) }
+            if ok.as_bool() == .Some(false) { fail refused_inside(p, r) }
+            if ok.as_bool() != .Some(true) { fail unclear(p) }
+            let .Some(ids) = v.get_view("message_ids") else { fail unclear(p) }
+            let .Some(first) = ids.at_view(0) else { fail unclear(p) }
+            let id = first.as_str() ?? ""
+            if id.is_empty() { fail unclear(p) }
+            id
         }
         .Smtp2go => {
             let .Some(data) = v.get_view("data") else { fail unclear(p) }
-            if number_at(data, "failed") > 0 { fail refused_inside(p, r) }
+            if number_at(data, "failed") > 0 {
+                if number_at(data, "succeeded") == 0 { fail refused_inside(p, r) }
+                fail mail.Error.Unknown("smtp2go sent some of it and failed on the rest")
+            }
             let id = string_at(data, "email_id")
-            if id.is_empty() { fail refused_inside(p, r) }
-            id
+            // A scheduled message has this one instead.
+            if id.is_empty() { required(p, data, "schedule_id")? } else { id }
         }
         .Mailjet => {
             let .Some(messages) = v.get_view("Messages") else { fail unclear(p) }
             let .Some(first) = messages.at_view(0) else { fail unclear(p) }
-            if string_at(first, "Status") != "success" { fail refused_inside(p, r) }
+            let status = string_at(first, "Status")
+            if status == "error" { fail refused_inside(p, r) }
+            if status != "success" { fail unclear(p) }
             match first.get_view("To") {
                 .Some(to) => match to.at_view(0) { .Some(one) => string_at(one, "MessageUUID"), .None => "" }
                 .None => ""
@@ -262,6 +286,24 @@ priv fn refused_inside(p: Provider, r: http.ClientResponse) -> mail.Error {
 }
 
 priv fn unclear(p: Provider) -> mail.Error { .Unknown("${p.name()} gave an answer that could not be read") }
+
+/// The id at `key`. An answer without one does not show that the message was taken.
+priv fn required(p: Provider, v: std.json.Value, key: str) -> str fails { mail.Error } {
+    let id = string_at(v, key)
+    if id.is_empty() { fail unclear(p) }
+    id
+}
+
+/// Whether MailerSend's answer carries this kind of warning.
+priv fn warned(v: std.json.Value, kind: str) -> bool {
+    let .Some(warnings) = v.get_view("warnings") else { return false }
+    let at: u64 = 0
+    while warnings.at_view(at) is .Some(one) {
+        if string_at(one, "type") == kind { return true }
+        at += 1
+    }
+    false
+}
 
 /// The text or number at `key`, or nothing.
 priv fn string_at(v: std.json.Value, key: str) -> str {
