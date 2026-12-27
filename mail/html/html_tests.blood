@@ -117,3 +117,13 @@ test "long words wrap and raw html gets the theme's color" {
     assert html.contains("class=\"m-text\" style=\"padding:0 0 0px;")
     assert html.contains("color:#19191b;overflow-wrap:break-word;word-break:break-word;\"><p>Hi</p>")
 }
+
+test "classic Outlook gets the theme width around the fluid content table" {
+    let body = page([text("Only once")], theme: Theme { width: 640 })?
+    assert body.html.contains("<!--[if mso]><table role=\"presentation\" align=\"center\" width=\"640\"")
+    assert body.html.contains("<tr><td><![endif]-->\n<table role=\"presentation\" width=\"100%\"")
+    assert body.html.contains("max-width:640px;")
+    assert body.html.contains("</table>\n<!--[if mso]></td></tr></table><![endif]-->\n</td></tr>")
+    assert body.html.split("Only once").len() == 2
+    assert body.text == "Only once"
+}
