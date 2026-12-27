@@ -2,7 +2,7 @@
 
 # blood-mail
 
-Email for [Blood](https://github.com/anomalyco/blood). Write a message once, then send it through any of 11 providers or your own SMTP server.
+Email for [Blood](https://github.com/anomalyco/blood). Write a message once, then send it through any of 15 providers or your own SMTP server.
 
 [For agents](#for-agents) · [Providers](#providers) · [Quick start](#quick-start) · [HTML](#html) · [SMTP](#smtp) · [Errors](#errors) · [Testing](#testing)
 
@@ -38,9 +38,20 @@ Read https://raw.githubusercontent.com/simciudev/blood-mail/main/skills/blood-ma
 | [SendGrid](https://sendgrid.com) | `mail.api.sendgrid(key)` | yes | 10 | yes |
 | [SMTP2GO](https://www.smtp2go.com) | `mail.api.smtp2go(key)` | yes | no | yes |
 | [ZeptoMail](https://www.zoho.com/zeptomail/) | `mail.api.zeptomail(token)` | no | no | yes |
+| [Azure Communication Services](https://learn.microsoft.com/en-us/rest/api/communication/email/email/send) | `mail.api.azure(resource, token)` | no | no | no |
+| [Cloudflare Email Service](https://developers.cloudflare.com/email-service/get-started/send-emails/) | `mail.api.cloudflare(account_id, token)` | no | no | yes |
+| [Gmail](https://developers.google.com/workspace/gmail/api/guides/sending) | `mail.api.gmail(token)` | no | no | yes |
+| [Microsoft Graph](https://learn.microsoft.com/en-us/graph/api/user-sendmail) | `mail.api.graph(token)` | no | no | yes |
 | Any SMTP server | `mail.smtp.server(host)` | no | no | yes |
 
 All of them send HTML, plain text, attachments, cc, bcc and reply-to. If a message uses something its provider lacks, it fails with a clear error. Nothing is dropped silently.
+
+The four APIs above SMTP are unreleased. The v0.1.0 examples below use the original 11. For the new APIs, use matching packages from this revision. Supply current access tokens from your application and refresh them there.
+
+- Azure takes the resource name alone and a Microsoft Entra access token for Communication Services. Configure the sender name in Azure. The receipt ID tracks the send operation.
+- Cloudflare needs an account ID and an Email Sending Write token. Check recipient outcomes before retrying an `Unknown` result.
+- Gmail needs a user token with `gmail.send`. Graph uses delegated `Mail.Send` with `/me/sendMail` and returns an empty receipt ID on acceptance.
+- Gmail and Graph extract recipients from the submitted MIME, including Bcc. Use the normal `mail.encode` for direct delivery to keep Bcc private.
 
 So far only Resend has been tested with a real account. SMTP is tested with a local server, and the other providers with simulated answers.
 
@@ -167,6 +178,13 @@ Two layers handle failures for you. Add them after the first one in `provide`:
 Neither sends again after `Unknown`, so nobody gets the same email twice.
 
 ## Testing
+
+Validate a message and its provider options without connecting or sending. This checks message fields and supported features only. It cannot verify credentials or deliverability.
+
+```blood
+mail.check(message)?
+mail.api.resend("test").check(message)?
+```
 
 `Memory` keeps messages instead of sending them:
 

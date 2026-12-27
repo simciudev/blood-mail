@@ -122,6 +122,7 @@ pub fn main() fails { mail.Error, NotFound } {
 }
 ```
 
+- Unreleased providers beyond v0.1.0 include `azure(resource, token)`, `cloudflare(account_id, token)`, `gmail(token)` and `graph(token)`. Check the installed revision first. Pass current access tokens, never passwords.
 - Providers in `mail.api`: `brevo(key)`, `mailersend(token)`, `mailjet(key, secret)`, `mailpace(token)`, `mailtrap(token)`, `postmark(token)`, `resend(key)`, `sendgrid(key)`, `ses(region, access_key_id, secret)`, `smtp2go(key)`, `zeptomail(token)`. Another region: `.with_base_url(url)`.
 - SMTP: port 465 with TLS unless you add `.with_starttls()` (587), `.with_port(n)`, `.with_ca_pem(pem)` or `.with_plain(port)` (this machine only). `.check_login()` tests the settings without sending.
 - A second provider: put `mail.api.Backup(provider)` or `mail.smtp.Backup(config)` after the first mailer.

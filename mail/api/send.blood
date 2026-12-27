@@ -43,14 +43,14 @@ priv fn random_name() -> str needs { std.sys.Random } fails { mail.Error } {
 
 /// The request that sends `m`. Pure, so that tests can compare it.
 priv fn request_for(p: Provider, m: mail.Message, unique: str, now: std.time.Timestamp) -> http.ClientRequest fails { mail.Error } {
-    let body = if p.kind is .Ses { ses_body(m, unique, now)? } else { body_for(p.kind, m) }
+    let body = body_for(p.kind, m, unique, now)?
     try { with_login(p, m, body, now)?.with_header("Accept", "application/json")? } catch {
         // The bad value is a key, so it stays out of the message.
         _ => fail mail.Error.Rejected { status: 0, detail: "the ${p.name()} key is empty or has a character a key cannot have" }
     }
 }
 
-priv fn body_for(kind: Kind, m: mail.Message) -> str {
+priv fn body_for(kind: Kind, m: mail.Message, unique: str, now: std.time.Timestamp) -> str fails { mail.Error } {
     match kind {
         .Brevo => brevo_body(m)
         .MailerSend => mailersend_body(m)
@@ -60,7 +60,16 @@ priv fn body_for(kind: Kind, m: mail.Message) -> str {
         .Postmark => postmark_body(m)
         .Resend => resend_body(m)
         .SendGrid => sendgrid_body(m)
-        .Ses => ""
+        .Ses => ses_body(m, unique, now)?
+        .Azure => azure_body(m)
+        .Cloudflare => cloudflare_body(m)
+        .Gmail | .Graph => {
+            let mime = mail.encode_for_submission(m, unique, now)?
+            let raw = std.enc.base64_str(mime.view_of(), .Standard)
+            if kind is .Graph { raw } else {
+                json({ mut w => field(mut w, "raw", raw.replace("+", "-").replace("/", "_").replace("=", "")) })
+            }
+        }
         .Smtp2go => smtp2go_body(m)
         .ZeptoMail => zeptomail_body(m)
     }
@@ -70,6 +79,10 @@ priv fn body_for(kind: Kind, m: mail.Message) -> str {
 priv fn with_login(p: Provider, m: mail.Message, body: str, now: std.time.Timestamp) -> http.ClientRequest fails { http.InvalidHeader } {
     let key: view str = p.key.expose()
     match p.kind {
+        .Azure => post(p, "/emails:send?api-version=2023-03-31", body).with_bearer(key)?
+        .Cloudflare => post(p, "/client/v4/accounts/${p.resource}/email/sending/send", body).with_bearer(key)?
+        .Gmail => post(p, "/gmail/v1/users/me/messages/send", body).with_bearer(key)?
+        .Graph => post(p, "/v1.0/me/sendMail", body).with_bearer(key)?
         .Brevo => post(p, "/v3/smtp/email", body).with_header("api-key", key)?
         .MailerSend => post(p, "/v1/email", body).with_bearer(key)?
         .Mailjet => post(p, "/v3.1/send", body).with_header("Authorization", basic(key, p.secret.expose()))?
@@ -94,8 +107,7 @@ priv fn with_login(p: Provider, m: mail.Message, body: str, now: std.time.Timest
 
 priv fn post(p: Provider, path: str, body: str) -> http.ClientRequest {
     let ms = p.timeout_ms
-    http.ClientRequest.post("${p.base}$path")
-        .with_json_body(body)
+    let request = http.ClientRequest.post("${p.base}$path")
         .with_timeout(http.ClientTimeout {
             connect_ms: std.num.min<u64>(ms, 10_000),
             headers_ms: ms,
@@ -103,6 +115,7 @@ priv fn post(p: Provider, path: str, body: str) -> http.ClientRequest {
             idle_ms: ms,
         })
         .with_max_response_bytes(1_048_576)
+    if p.kind is .Graph { request.with_text_body(body) } else { request.with_json_body(body) }
 }
 
 priv fn basic(user: str, password: str) -> str {
@@ -178,6 +191,27 @@ priv fn read_answer(p: Provider, r: http.ClientResponse) -> mail.Receipt fails {
     if !r.is_ok() { fail refusal(p, r.status, r.bytes(), r.retry_after_secs()) }
     let v = std.json.Value.parse_bytes(r.bytes()) ?? .Null
     let id: str = match p.kind {
+        .Graph => ""
+        .Azure | .Gmail => {
+            let id = string_at(v, "id")
+            if id.is_empty() { fail unclear(p) }
+            id
+        }
+        .Cloudflare => {
+            let .Some(ok) = v.get_view("success") else { fail unclear(p) }
+            if ok.as_bool() == .Some(false) { fail refused_inside(p, r) }
+            let .Some(result) = v.get_view("result") else { fail unclear(p) }
+            for key in ["permanent_bounces", "suppressed_recipients"] {
+                if result.get_view(key) is .Some(list) {
+                    if list.at_view(0).is_some() {
+                        fail mail.Error.Unknown("cloudflare reported bounced or suppressed recipients, others may have received mail")
+                    }
+                }
+            }
+            let id = string_at(result, "message_id")
+            if id.is_empty() { fail unclear(p) }
+            id
+        }
         .Brevo => string_at(v, "messageId")
         .MailerSend => r.header("x-message-id") ?? ""
         .SendGrid => r.header("X-Message-Id") ?? ""

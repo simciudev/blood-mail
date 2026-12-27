@@ -11,6 +11,10 @@ fn at() -> std.time.Timestamp fails { std.Malformed } { std.time.parse_rfc3339("
 /// Every provider, each with keys that are easy to look for.
 fn everyone() -> Vec<Provider> {
     [
+        azure("acme", "KEY"),
+        cloudflare("account", "KEY"),
+        gmail("KEY"),
+        graph("KEY"),
         brevo("KEY"),
         mailersend("KEY"),
         mailjet("KEY", "SECRET"),
@@ -28,6 +32,9 @@ fn everyone() -> Vec<Provider> {
 /// An answer each provider gives when it takes a message.
 fn yes(p: Provider) -> str {
     match p.kind {
+        .Graph => ""
+        .Azure | .Gmail => "{\"id\":\"m-1\"}"
+        .Cloudflare => "{\"success\":true,\"result\":{\"message_id\":\"m-1\",\"queued\":[\"ana@example.com\"]}}"
         .Brevo => "{\"messageId\":\"m-1\"}"
         .MailerSend | .SendGrid => ""
         .Mailjet => "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"MessageUUID\":\"m-1\"}]}]}"
@@ -60,13 +67,17 @@ test "sends to each provider and reads its id" {
         for p in everyone() {
             let receipt = sent(p, 200, yes(p))?
             assert receipt.provider == p.name()
-            if !(p.kind is .MailerSend | .SendGrid) { assert receipt.id == "m-1" }
+            if !(p.kind is .Graph | .MailerSend | .SendGrid) { assert receipt.id == "m-1" }
         }
     }
 }
 
 test "each provider gets its own address and login" {
     let want = [
+        ("https://acme.communication.azure.com/emails:send?api-version=2023-03-31", "Authorization", "Bearer KEY"),
+        ("https://api.cloudflare.com/client/v4/accounts/account/email/sending/send", "Authorization", "Bearer KEY"),
+        ("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", "Authorization", "Bearer KEY"),
+        ("https://graph.microsoft.com/v1.0/me/sendMail", "Authorization", "Bearer KEY"),
         ("https://api.brevo.com/v3/smtp/email", "api-key", "KEY"),
         ("https://api.mailersend.com/v1/email", "Authorization", "Bearer KEY"),
         ("https://api.mailjet.com/v3.1/send", "Authorization", "Basic S0VZOlNFQ1JFVA=="),
@@ -87,9 +98,10 @@ test "each provider gets its own address and login" {
     }
 }
 
-test "every body is JSON" {
+test "every provider except Graph takes JSON" {
     for p in everyone() {
         let request = request_for(p, sample(), "abc", at()?)?
+        if p.kind is .Graph { continue }
         let .Json(body) = request.body else { assert false }
         assert std.json.Value.parse(body)?.is_object()
     }
@@ -219,5 +231,39 @@ test "the backup never sends twice" {
             assert (result is .Ok(_)) == (one.1 == 1)
             assert http.ClientStubCtrl.request_count() == one.1
         }
+    }
+}
+
+test "Gmail and Graph use the same MIME with different encodings" {
+    let m = sample().add_bcc("hidden@example.com").attach(mail.Attachment.new("a.txt", "text/plain", b"abc"))
+    let g = request_for(graph("KEY"), m, "abc", at()?)?
+    let .Text(raw) = g.body else { assert false }
+    let mime = std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(raw).view_of(), .Standard)?)?
+    assert mime.contains("Bcc: hidden@example.com")
+    assert mime.contains("a.txt") && mime.contains("Subject: Welcome")
+    assert !std.text.from_utf8(mail.encode(m, "abc", at()?)?)?.contains("hidden@example.com")
+    let .Json(body) = request_for(gmail("KEY"), m, "abc", at()?)?.body else { assert false }
+    assert std.json.Value.parse(body)?.get("raw")?.as_str() == .Some(raw.replace("+", "-").replace("/", "_").replace("=", ""))
+}
+
+test "Azure and Cloudflare encode addresses and files" {
+    let m = sample().add_reply_to("help@example.com").attach(mail.Attachment.new("a.txt", "text/plain", b"abc"))
+    let a = azure_body(m)
+    assert a.contains("\"senderAddress\":\"hi@acme.com\"") && a.contains("\"displayName\":\"Ana\"")
+    assert a.contains("\"plainText\":\"Hello\"") && a.contains("\"contentInBase64\":\"YWJj\"")
+    let c = cloudflare_body(m)
+    assert c.contains("\"reply_to\":{\"address\":\"help@example.com\"}")
+    assert c.contains("\"disposition\":\"attachment\"")
+    assert (try azure("bad.example", "KEY").check(m)) is .Err(.Invalid { .. })
+    assert (try cloudflare("../", "KEY").check(m)) is .Err(.Invalid { .. })
+}
+
+test "partial Cloudflare delivery cannot trigger a backup" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let p = cloudflare("account", "KEY")
+        assert sent(p, 200, "{\"success\":true,\"result\":{\"permanent_bounces\":[\"a@example.com\"]}}") is .Err(.Unknown { .. })
+        assert sent(p, 200, "{\"success\":false}") is .Err(.Rejected { .. })
+        assert sent(graph("KEY"), 202, "")?.id.is_empty()
+        assert sent(azure("acme", "KEY"), 202, "{\"id\":\"op\"}")?.id == "op"
     }
 }

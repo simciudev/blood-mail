@@ -9,12 +9,23 @@ priv const MAX_LINE: u64 = 998
 /// `unique` names this message in `Message-ID` and in the part boundaries, so pass fresh random
 /// letters and digits each time. `bcc` recipients are never written, and neither are `tags`.
 pub fn encode(m: Message, unique: str, date: std.time.Timestamp) -> Vec<u8> fails { Error } {
+    encode_message(m, unique, date, false)?
+}
+
+/// Only for submission APIs that extract recipients from the MIME headers.
+/// Never transmit these bytes directly to recipients or an SMTP server.
+pub fn encode_for_submission(m: Message, unique: str, date: std.time.Timestamp) -> Vec<u8> fails { Error } {
+    encode_message(m, unique, date, true)?
+}
+
+priv fn encode_message(m: Message, unique: str, date: std.time.Timestamp, include_bcc: bool) -> Vec<u8> fails { Error } {
     check(m)?
     let out = std.bytes.Bytes.new()
     put(mut out, "Date: ${rfc5322_date(date)}")
     put_addresses(mut out, "From", [m.from.clone()])
     put_addresses(mut out, "To", m.to)
     put_addresses(mut out, "Cc", m.cc)
+    if include_bcc { put_addresses(mut out, "Bcc", m.bcc) }
     put_addresses(mut out, "Reply-To", m.reply_to)
     put_text_header(mut out, "Subject", m.subject)?
     put(mut out, "Message-ID: ${message_id(m, unique)}")

@@ -19,12 +19,12 @@ priv fn field_if(mut w: std.json.Writer, name: str, value: str) {
 
 /// How an API spells the keys of an address object.
 @derive(Copy, Eq)
-priv enum Spelling { Lower, Upper, Zoho }
+priv enum Spelling { Lower, Upper, Named, Azure }
 
 priv fn address(mut w: std.json.Writer, a: mail.Address, s: Spelling) {
     w.object({ mut w =>
-        field(mut w, match s { .Lower => "email", .Upper => "Email", .Zoho => "address" }, a.email)
-        field_if(mut w, if s is .Upper { "Name" } else { "name" }, a.name)
+        field(mut w, match s { .Lower => "email", .Upper => "Email", .Named | .Azure => "address" }, a.email)
+        field_if(mut w, match s { .Upper => "Name", .Azure => "displayName", _ => "name" }, a.name)
     })
 }
 
@@ -357,11 +357,11 @@ priv fn smtp2go_file(mut w: std.json.Writer, name: str, a: mail.Attachment) {
 priv fn zeptomail_body(m: mail.Message) -> str {
     json({ mut w =>
         w.key("from")
-        address(mut w, m.from, .Zoho)
+        address(mut w, m.from, .Named)
         zoho_recipients(mut w, "to", m.to)
         zoho_recipients(mut w, "cc", m.cc)
         zoho_recipients(mut w, "bcc", m.bcc)
-        objects(mut w, "reply_to", m.reply_to, .Zoho)
+        objects(mut w, "reply_to", m.reply_to, .Named)
         field(mut w, "subject", m.subject)
         field_if(mut w, "htmlbody", m.html)
         field_if(mut w, "textbody", m.text)
@@ -387,8 +387,49 @@ priv fn zoho_recipients(mut w: std.json.Writer, key: str, list: Vec<mail.Address
         for a in list {
             w.object({ mut w =>
                 w.key("email_address")
-                address(mut w, a, .Zoho)
+                address(mut w, a, .Named)
             })
         }
+    })
+}
+
+priv fn cloudflare_body(m: mail.Message) -> str {
+    json({ mut w =>
+        w.key("from")
+        address(mut w, m.from, .Named)
+        objects(mut w, "to", m.to, .Named)
+        objects(mut w, "cc", m.cc, .Named)
+        objects(mut w, "bcc", m.bcc, .Named)
+        first_reply_to(mut w, "reply_to", m, .Named)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "html", m.html)
+        field_if(mut w, "text", m.text)
+        header_object(mut w, "headers", m)
+        files(mut w, "attachments", m, { _ => true }, { mut w, a => typed_file(mut w, a) })
+    })
+}
+
+priv fn azure_body(m: mail.Message) -> str {
+    json({ mut w =>
+        field(mut w, "senderAddress", m.from.email)
+        w.key("recipients")
+        w.object({ mut w =>
+            objects(mut w, "to", m.to, .Azure)
+            objects(mut w, "cc", m.cc, .Azure)
+            objects(mut w, "bcc", m.bcc, .Azure)
+        })
+        w.key("content")
+        w.object({ mut w =>
+            field(mut w, "subject", m.subject)
+            field_if(mut w, "plainText", m.text)
+            field_if(mut w, "html", m.html)
+        })
+        objects(mut w, "replyTo", m.reply_to, .Azure)
+        header_object(mut w, "headers", m)
+        files(mut w, "attachments", m, { _ => true }, { mut w, a =>
+            field(mut w, "name", a.name)
+            field(mut w, "contentType", a.content_type)
+            field(mut w, "contentInBase64", base64(a))
+        })
     })
 }

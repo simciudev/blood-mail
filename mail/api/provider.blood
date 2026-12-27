@@ -3,6 +3,10 @@ namespace mail.api
 
 @derive(Copy, Eq, Show)
 priv enum Kind {
+    Azure
+    Cloudflare
+    Gmail
+    Graph
     Brevo
     MailerSend
     Mailjet
@@ -26,6 +30,7 @@ pub struct Provider {
     /// Temporary AWS credentials carry this too.
     priv session: std.Redacted<str>
     priv aws_region: str
+    priv resource: str = ""
     priv base: str
     priv timeout_ms: u64
 }
@@ -41,6 +46,25 @@ priv fn account(kind: Kind, key: str, base: str) -> Provider {
         timeout_ms: 30_000,
     }
 }
+
+/// Azure Communication Services resource name and Microsoft Entra access token.
+pub fn azure(resource: str, token: str) -> Provider {
+    let p = account(.Azure, token, "https://$resource.communication.azure.com")
+    p.resource = resource.clone()
+    p
+}
+
+pub fn cloudflare(account_id: str, token: str) -> Provider {
+    let p = account(.Cloudflare, token, "https://api.cloudflare.com")
+    p.resource = account_id.clone()
+    p
+}
+
+/// OAuth access token with gmail.send permission.
+pub fn gmail(token: str) -> Provider { account(.Gmail, token, "https://gmail.googleapis.com") }
+
+/// Delegated Microsoft Graph access token with Mail.Send permission.
+pub fn graph(token: str) -> Provider { account(.Graph, token, "https://graph.microsoft.com") }
 
 pub fn brevo(api_key: str) -> Provider { account(.Brevo, api_key, "https://api.brevo.com") }
 
@@ -98,6 +122,10 @@ pub fn Provider.with_timeout_ms(move p: Provider, ms: u64) -> Provider {
 /// The name in receipts and errors, such as `resend`.
 pub fn Provider.name(p: Provider) -> str {
     match p.kind {
+        .Azure => "azure"
+        .Cloudflare => "cloudflare"
+        .Gmail => "gmail"
+        .Graph => "graph"
         .Brevo => "brevo"
         .MailerSend => "mailersend"
         .Mailjet => "mailjet"
@@ -129,6 +157,9 @@ pub struct Support {
 pub fn Provider.support(p: Provider) -> Support {
     let many = std.u64.MAX
     match p.kind {
+        .Azure => Support { reply_to: many, inline_images: false }
+        .Cloudflare => Support {}
+        .Gmail | .Graph => Support { reply_to: many }
         .Brevo => Support { tags: many, send_at: true, inline_images: false }
         .MailerSend => Support { tags: 5, send_at: true }
         .Mailjet => Support { tags: 1 }
@@ -146,6 +177,13 @@ pub fn Provider.support(p: Provider) -> Support {
 /// Refuses a message this provider would send without part of it.
 pub fn Provider.check(p: Provider, m: mail.Message) fails { mail.Error } {
     mail.check(m)?
+    if p.kind is .Azure | .Cloudflare {
+        if p.resource.is_empty() { fail refused("resource", "missing resource name or account ID") }
+        for i in 0..p.resource.len() {
+            let c = p.resource.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' { fail refused("resource", "expected a resource name or account ID") }
+        }
+    }
     let s = p.support()
     let name = p.name()
     if m.reply_to.len() > s.reply_to { fail refused("reply_to", "can hold ${s.reply_to} address at $name") }
@@ -158,7 +196,7 @@ pub fn Provider.check(p: Provider, m: mail.Message) fails { mail.Error } {
         }
     }
     // These APIs take headers as a JSON object, which can hold a name once.
-    if !(p.kind is .Postmark | .Ses | .Smtp2go | .MailerSend) {
+    if !(p.kind is .Gmail | .Graph | .Postmark | .Ses | .Smtp2go | .MailerSend) {
         for i in 0..m.headers.len() {
             for j in 0..i {
                 if std.text.eq_ignore_ascii_case(m.headers[i].name, m.headers[j].name) {
