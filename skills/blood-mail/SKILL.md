@@ -5,7 +5,7 @@ description: Send email from Blood code with the blood-mail library (packages `m
 
 # blood-mail
 
-One `mail.Message`, one `mail.Mailer` service, and layers that do the sending. The snippets match `v0.1.0` and Blood 0.0.25.
+One `mail.Message`, one `mail.Mailer` service, and layers that do the sending. The snippets match `v0.2.0` and Blood 0.0.25.
 
 ## Rules
 
@@ -28,9 +28,9 @@ Package {
     entry: "app.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }, caps: [.Clock] }
-        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }, caps: [.Clock] }
-        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail" }, caps: [.Clock] }
+        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/html" }, caps: [.Clock] }
+        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -44,7 +44,7 @@ Package {
 **SMTP** (`mail.smtp`): keep `mail` and `mail.html`, and replace the rest:
 
 ```blood
-        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
         Grant { via: ["mail.smtp", "tls"], caps: [.Fs] }
@@ -122,7 +122,7 @@ pub fn main() fails { mail.Error, NotFound } {
 }
 ```
 
-- Unreleased providers beyond v0.1.0 include `azure(resource, token)`, `cloudflare(account_id, token)`, `gmail(token)` and `graph(token)`. Check the installed revision first. Pass current access tokens, never passwords.
+- `azure(resource, token)`, `cloudflare(account_id, token)`, `gmail(token)` and `graph(token)` need `v0.2.0` or newer. Pass current access tokens, never passwords.
 - Providers in `mail.api`: `brevo(key)`, `mailersend(token)`, `mailjet(key, secret)`, `mailpace(token)`, `mailtrap(token)`, `postmark(token)`, `resend(key)`, `sendgrid(key)`, `ses(region, access_key_id, secret)`, `smtp2go(key)`, `zeptomail(token)`. Another region: `.with_base_url(url)`.
 - SMTP: port 465 with TLS unless you add `.with_starttls()` (587), `.with_port(n)`, `.with_ca_pem(pem)` or `.with_plain(port)` (this machine only). `.check_login()` tests the settings without sending.
 - A second provider: put `mail.api.Backup(provider)` or `mail.smtp.Backup(config)` after the first mailer.

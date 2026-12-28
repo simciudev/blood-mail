@@ -46,7 +46,7 @@ Read https://raw.githubusercontent.com/simciudev/blood-mail/main/skills/blood-ma
 
 All of them send HTML, plain text, attachments, cc, bcc and reply-to. If a message uses something its provider lacks, it fails with a clear error. Nothing is dropped silently.
 
-The four APIs above SMTP are unreleased. The v0.1.0 examples below use the original 11. For the new APIs, use matching packages from this revision. Supply current access tokens from your application and refresh them there.
+Azure, Cloudflare, Gmail and Graph need `v0.2.0` or newer. Supply current access tokens from your application and refresh them there.
 
 - Azure takes the resource name alone and a Microsoft Entra access token for Communication Services. Use a bare sender address and configure its display name in Azure. The receipt ID tracks the send operation.
 - Cloudflare needs an account ID and an Email Sending Write token. Check recipient outcomes before retrying an `Unknown` result.
@@ -67,9 +67,9 @@ Package {
     entry: "app.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }, caps: [.Clock] }
-        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }, caps: [.Clock] }
-        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail" }, caps: [.Clock] }
+        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/html" }, caps: [.Clock] }
+        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     // Blood asks you to approve network and file access by hand.
@@ -229,9 +229,9 @@ Package {
     entry: "app.main"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     deps: [
-        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }, caps: [.Clock] }
-        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }, caps: [.Clock] }
-        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail" }, caps: [.Clock] }
+        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/html" }, caps: [.Clock] }
+        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
         Grant { via: ["mail.smtp", "tls"], caps: [.Fs] }
@@ -251,10 +251,10 @@ Package {
     entry: "app.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }, caps: [.Clock] }
-        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }, caps: [.Clock] }
-        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail" }, caps: [.Clock] }
+        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/html" }, caps: [.Clock] }
+        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.2.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
