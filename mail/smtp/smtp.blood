@@ -1,12 +1,48 @@
 namespace mail.smtp
 
-/// Sends each message to an SMTP server, over a connection of its own.
+/// Sends messages to an SMTP server. It keeps one connection open for the next message, so that
+/// only the first pays for connecting, TLS and the login.
 ///
 /// If the server refuses one recipient, the message goes to nobody. The receipt's `id` is the
 /// `Message-ID`.
 pub layer Smtp(config: Config): mail.Mailer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    fn send(message: mail.Message) -> mail.Receipt fails { mail.Error } { deliver(config, message)? }
+    let kept: std.sync.Mutex<Option<Idle>> = nothing_kept()
+    defer close_kept(move kept)
+    fn send(message: mail.Message) -> mail.Receipt fails { mail.Error } { deliver(config, message, kept)? }
+}
+
+/// A connection that is logged in and between messages.
+priv linear struct Idle {
+    link: Link
+    offers: Vec<str>
+    since: u64
+}
+
+/// How long a connection is kept. Servers drop quiet ones, usually after minutes.
+priv const KEEP_NS: u64 = 30_000_000_000
+
+/// How long a kept connection has to show that it still works.
+priv const PROBE_NS: u64 = 5_000_000_000
+
+priv fn nothing_kept() -> std.sync.Mutex<Option<Idle>> { std.sync.Mutex.new<Option<Idle>>(.None) }
+
+priv fn close_kept(move kept: std.sync.Mutex<Option<Idle>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    close_idle(std.sync.Mutex.into_inner(move kept))
+}
+
+priv fn close_idle(move idle: Option<Idle>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if move idle is .Some(i) {
+        let Idle { link, offers: _, since: _ } = move i
+        // A goodbye must not wait for a server that stopped reading.
+        link.deadline = 0
+        quit(move link)
+    }
+}
+
+/// Swaps what is kept, so no lock is held while talking to the server.
+priv fn swap(kept: std.sync.Mutex<Option<Idle>>, move next: Option<Idle>) -> Option<Idle> {
+    kept.with({ mut k => std.mem.replace<Option<Idle>>(mut k, move next) })
 }
 
 /// Sends to an SMTP server what the mailer before it certainly did not send:
@@ -16,13 +52,15 @@ pub layer Smtp(config: Config): mail.Mailer
 /// After `Unknown` it does nothing, because the message may be on its way already.
 pub layer Backup(config: Config): mail.Mailer
     needs { mail.Mailer, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let kept: std.sync.Mutex<Option<Idle>> = nothing_kept()
+    defer close_kept(move kept)
     fn send(message: mail.Message) -> mail.Receipt fails { mail.Error } {
         check(message)?
         match (try mail.Mailer.send(message)) {
             .Ok(receipt) => receipt
             .Err(e) => {
                 if e is .Invalid { .. } || !e.not_sent() { fail e }
-                deliver(config, message)?
+                deliver(config, message, kept)?
             }
         }
     }
@@ -32,7 +70,9 @@ pub layer Backup(config: Config): mail.Mailer
 /// not at the first message.
 pub fn Config.check_login(c: Config)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mail.Error } {
-    let _ = converse(c, .None)?
+    check_config(c)?
+    let t = talk(c, .None)
+    let _ = converse(c, mut t, deadline_of(c), .None)?
 }
 
 /// Refuses what SMTP cannot carry.
@@ -42,33 +82,100 @@ priv fn check(m: mail.Message) fails { mail.Error } {
     if m.send_at.is_some() { fail mail.Error.Invalid { field: "send_at", reason: "cannot be done by SMTP" } }
 }
 
-priv fn deliver(c: Config, m: mail.Message) -> mail.Receipt
+priv fn deliver(c: Config, m: mail.Message, kept: std.sync.Mutex<Option<Idle>>) -> mail.Receipt
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mail.Error } {
     check(m)?
+    check_config(c)?
+    // One deadline for everything, with the second connection if there is one.
+    let deadline = deadline_of(c)
     let bytes = std.sys.Random.bytes(16) ?? fail unavailable(c, broken("the system gave no random bytes"))
     let unique = std.enc.hex_str(bytes.view_of())
     let data = mail.encode(m, unique, std.sys.Clock.wall())?
-    let _ = converse(c, .Some(Envelope { from: m.from.email.clone(), to: m.recipients(), data }))?
+    let t = talk(c, .Some(Envelope { from: m.from.email.clone(), to: m.recipients(), data }))
+    let old = swap(kept, .None)
+    if move old is .Some(idle) {
+        let Idle { link, offers, since } = move idle
+        let now = std.sys.Clock.now()
+        if std.u64.saturating_sub(now, since) < KEEP_NS {
+            link.deadline = deadline
+            t.offers = offers
+            t.secure = true
+            match (try again(move link, mut t, c, kept)) {
+                .Ok(_) => return mail.Receipt { provider: "smtp", id: mail.message_id(m, unique) }
+                .Err(e) => if !may_start_afresh(t) { fail e }
+            }
+            t.stage = .Greeting
+            t.offers = []
+            t.broke = false
+            t.secure = c.security == Security.Tls
+        } else {
+            link.deadline = 0
+            quit(move link)
+        }
+    }
+    let _ = converse(c, mut t, deadline, .Some(kept))?
     mail.Receipt { provider: "smtp", id: mail.message_id(m, unique) }
 }
+
+priv fn deadline_of(c: Config) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(c.timeout_ms, 1_000_000))
+}
+
+/// After trouble on a kept connection: the message did not go, and the trouble may be the
+/// connection's. The server closed it, or takes no more messages over it.
+priv fn may_start_afresh(t: Talk) -> bool { !may_be_sent(t) && (t.broke || t.stage == Stage.From) }
 
 priv fn unavailable(c: Config, b: Broken) -> mail.Error {
     let detail = "no connection to ${c.host}:${c.port}: ${b.reason}"
     if b.for_good { .Rejected { status: 0, detail } } else { .Unavailable { detail, retry_after_ms: 0 } }
 }
 
-priv fn converse(c: Config, move envelope: Option<Envelope>) -> str
+/// Sends one more message over a connection that is logged in.
+priv fn again(move link: Link, mut t: Talk, c: Config, kept: std.sync.Mutex<Option<Idle>>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { mail.Error } {
+    let bytes = match (try envelope_from(mut t)) {
+        .Ok(.Send(bytes)) => bytes
+        .Ok(_) => []
+        .Err(e) => {
+            quit(move link)
+            fail e
+        }
+    }
+    // A connection that died in silence must not use up the time a new one needs.
+    let deadline = link.deadline
+    link.deadline = std.num.min<u64>(deadline, std.u64.saturating_add(std.sys.Clock.now(), PROBE_NS))
+    let (on, sent) = send_all(move link, bytes.view_of())
+    if sent is .Err(e) {
+        t.broke = true
+        close_link(move on)
+        fail unavailable(c, e)
+    }
+    let buffer = std.bytes.Bytes.new()
+    let (ready, first) = turn(move on, mut t, mut buffer, c)
+    if first is .Err(e) {
+        ready.deadline = 0
+        quit(move ready)
+        fail e
+    }
+    ready.deadline = deadline
+    carry_on(move ready, c, mut t, mut buffer, .None, .Some(kept))?
+}
+
+priv fn converse(c: Config, mut t: Talk, deadline: u64, kept: Option<view std.sync.Mutex<Option<Idle>>>) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mail.Error } {
-    check_config(c)?
     // Read first, so that the server does not wait while the certificates load.
     let roots = trust(c)?
-    let t = talk(c, move envelope)
-    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(c.timeout_ms, 1_000_000))
     let link = try { connect(c.host, c.port, deadline)? } catch { e => fail unavailable(c, e) }
     if c.security == Security.Tls {
         link = try { upgrade(move link, c.host, roots.clone())? } catch { e => fail unavailable(c, e) }
     }
     let buffer = std.bytes.Bytes.new()
+    carry_on(move link, c, mut t, mut buffer, .Some(roots), kept)?
+}
+
+/// Talks until the message is delivered or refused. `roots` is for the switch to TLS.
+priv fn carry_on(move link: Link, c: Config, mut t: Talk, mut buffer: std.bytes.Bytes, move roots: Option<tls.TrustStore>, kept: Option<view std.sync.Mutex<Option<Idle>>>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { mail.Error } {
     loop (now: Link = link) {
         let (on, done) = turn(move now, mut t, mut buffer, c)
         match done {
@@ -77,7 +184,12 @@ priv fn converse(c: Config, move envelope: Option<Envelope>) -> str
                 fail e
             }
             .Ok(.Done(words)) => {
-                quit(move on)
+                if kept is .Some(k) && buffer.is_empty() {
+                    let old = swap(k, .Some(Idle { link: move on, offers: t.offers.clone(), since: std.sys.Clock.now() }))
+                    close_idle(move old)
+                } else {
+                    quit(move on)
+                }
                 break words
             }
             .Ok(.Upgrade) => {
@@ -86,7 +198,7 @@ priv fn converse(c: Config, move envelope: Option<Envelope>) -> str
                     close_link(move on)
                     fail refused("${c.host} sent data ahead of the switch to TLS")
                 }
-                let safe = try { upgrade(move on, c.host, roots.clone())? } catch { e => fail unavailable(c, e) }
+                let safe = try { upgrade(move on, c.host, roots.clone() ?? tls.TrustStore.new())? } catch { e => fail unavailable(c, e) }
                 let (ready, sent) = send_all(move safe, secured(mut t).view_of())
                 match sent {
                     .Ok(_) => continue(ready)
@@ -96,7 +208,7 @@ priv fn converse(c: Config, move envelope: Option<Envelope>) -> str
                     }
                 }
             }
-            .Ok(.Send(_)) => continue(on)
+            .Ok(.Send(_)) | .Ok(.More) => continue(on)
         }
     }
 }
@@ -114,12 +226,20 @@ priv fn turn(move link: Link, mut t: Talk, mut buffer: std.bytes.Bytes, c: Confi
         match (try take_reply(mut buffer)) {
             .Err(e) => break (now, .Err(if may_be_sent(t) { lost(c, t, broken("its answer made no sense")) } else { e }))
             .Ok(.Some(reply)) => match (try next(mut t, reply)) {
+                .Err(e) if reply.code == 421 => {
+                    // The server is closing the connection.
+                    t.broke = true
+                    break (now, .Err(e))
+                }
                 .Err(e) => break (now, .Err(e))
                 .Ok(.Send(bytes)) => {
                     let (on, sent) = send_all(move now, bytes.view_of())
                     match sent {
                         .Ok(_) => break (on, .Ok(.Send(bytes)))
-                        .Err(e) => break (on, .Err(lost(c, t, e)))
+                        .Err(e) => {
+                            t.broke = true
+                            break (on, .Err(lost(c, t, e)))
+                        }
                     }
                 }
                 .Ok(step) => break (now, .Ok(step))
@@ -128,7 +248,10 @@ priv fn turn(move link: Link, mut t: Talk, mut buffer: std.bytes.Bytes, c: Confi
                 let (on, got) = receive(move now, mut buffer)
                 match got {
                     .Ok(_) => continue(on)
-                    .Err(e) => break (on, .Err(lost(c, t, e)))
+                    .Err(e) => {
+                        t.broke = true
+                        break (on, .Err(lost(c, t, e)))
+                    }
                 }
             }
         }

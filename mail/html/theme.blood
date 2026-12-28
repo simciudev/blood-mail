@@ -45,6 +45,10 @@ priv fn check_theme(t: Theme) fails { mail.Error } {
     for c in colors {
         if !is_hex_color(c) { fail bad("theme", "has a color that is not #rgb or #rrggbb: $c") }
     }
+    if t.width == 0 { fail bad("theme", "has no width") }
+    if t.font.trim().is_empty() { fail bad("theme", "has no font") }
+    // An open quote would swallow the rest of the style.
+    if t.font.split("'").len() % 2 == 0 { fail bad("theme", "has a font with a quote that is never closed") }
     for i in 0..t.font.len() {
         let c = t.font.byte(i)
         if !(std.text.is_ascii_alnum(c) || c == ' ' || c == ',' || c == '-' || c == '\'') {

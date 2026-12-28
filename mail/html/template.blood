@@ -13,8 +13,8 @@ priv enum Place {
     Link
     /// The start of a picture's address.
     Picture
-    /// Later in a link: the value is one piece of an address.
-    LinkPart
+    /// Later in a link that `quote` opened: the value is one piece of an address.
+    LinkPart { quote: u8 }
     /// In a `style` attribute.
     Style
 }
@@ -74,7 +74,7 @@ pub fn Template.fill(t: Template, values: [(str, str)]) -> mail.Body fails { mai
     for p in t.pieces {
         match p {
             .Fixed(text) => filled.push(text)
-            .Field { name, place } => filled.push(made_safe(name, value_of(values, name)?, place)?)
+            .Field { name, place } => filled.push(made_safe(filled, name, value_of(values, name)?, place)?)
         }
     }
     if t.text.is_empty() { return mail.Body { text: to_text(filled), html: filled } }
@@ -95,7 +95,8 @@ priv fn value_of(values: [(str, str)], name: str) -> str fails { mail.Error } {
     fail bad("template", "needs a value for {{$name}}")
 }
 
-priv fn made_safe(name: str, value: str, place: Place) -> str fails { mail.Error } {
+/// `before` is the HTML so far.
+priv fn made_safe(before: str, name: str, value: str, place: Place) -> str fails { mail.Error } {
     match place {
         .Words => lines(value)
         .Markup => value.clone()
@@ -108,7 +109,18 @@ priv fn made_safe(name: str, value: str, place: Place) -> str fails { mail.Error
             if !is_picture(value) { fail bad("template", "needs a whole https:, http: or cid: address in {{$name}}") }
             html.escape_attr(value)
         }
-        .LinkPart => percent_encoded(value)
+        .LinkPart(quote) => {
+            // After `https://acme.com`, a value such as `.evil.com` would lead somewhere else.
+            if ends_in_host(before, quote) {
+                for i in 0..value.len() {
+                    let c = value.byte(i)
+                    if !std.text.is_ascii_alnum(c) && c != '-' {
+                        fail bad("template", "needs only letters, digits and - in {{$name}}, because it is part of a host name")
+                    }
+                }
+            }
+            percent_encoded(value)
+        }
         .Style => {
             for i in 0..value.len() {
                 let c = value.byte(i)
@@ -119,6 +131,23 @@ priv fn made_safe(name: str, value: str, place: Place) -> str fails { mail.Error
             value.clone()
         }
     }
+}
+
+/// Whether the address that `quote` opened last has only a part of its host so far.
+priv fn ends_in_host(before: str, quote: u8) -> bool {
+    let from = before.len()
+    while from > 0 && before.byte(from - 1) != quote { from -= 1 }
+    let link = address_start(before[from..before.len()])
+    let host: u64 = if link.starts_with("https://") { 8 } else if link.starts_with("http://") { 7 } else if link.starts_with("//") { 2 } else { return false }
+    let said = link[host..link.len()]
+    !said.is_empty() && !said.contains("/") && !said.contains("?") && !said.contains("#")
+}
+
+/// `value` as a browser reads the start of an address: entities decoded, lower case, and without
+/// spaces and control characters, because `java\nscript:` works for it.
+priv fn address_start(value: str) -> str {
+    let decoded = std.bytes.of_str(html.decode_entities_in(value, .Attribute))
+    std.text.from_utf8_lossy([c for c in decoded if c > ' ']).lower()
 }
 
 priv fn percent_encoded(value: str) -> str {
@@ -135,10 +164,18 @@ priv fn percent_encoded(value: str) -> str {
     out
 }
 
+/// Where in the HTML the reader is. Inside a tag it follows the steps a browser takes, so that
+/// both agree on which attribute a value belongs to.
 @derive(Copy, Eq)
 priv enum Where {
     Words
-    Tag
+    TagName
+    BeforeAttribute
+    AttributeName
+    AfterAttributeName
+    BeforeValue
+    /// A value without quotes.
+    BareValue
     Value { quote: u8 }
     Comment
 }
@@ -147,7 +184,7 @@ priv fn read_html(source: str) -> Vec<Piece> fails { mail.Error } {
     let pieces: Vec<Piece> = []
     let at: Where = .Words
     // The attribute being read, and where its value began in `source`.
-    let word_from: u64 = 0
+    let attribute_from: u64 = 0
     let attribute_name: str = ""
     let value_from: u64 = 0
     let tag_from: u64 = 0
@@ -157,7 +194,12 @@ priv fn read_html(source: str) -> Vec<Piece> fails { mail.Error } {
         if starts_at(source, "{{", i) {
             let hole = read_field(source, i)?
             pieces.push(.Fixed(source[from..i].clone()))
-            let place = field_place(hole, at, attribute_name, i == value_from)?
+            let place = match at {
+                // `<{{x}}` would let the value name a tag.
+                .Words if i > 0 && source.byte(i - 1) == '<' => fail bad("template", "has {{${hole.name}}} right after <")
+                .Value(quote) if !hole.markup => value_place(source, hole, tag_from, attribute_name, source[value_from..i], quote)?
+                _ => field_place(hole, at)?
+            }
             pieces.push(.Field { name: hole.name.clone(), place })
             i = hole.end
             from = i
@@ -169,9 +211,8 @@ priv fn read_html(source: str) -> Vec<Piece> fails { mail.Error } {
                 if starts_at(source, "<!--", i) && !starts_at(source, "<!--[if", i) {
                     if starts_at(source, "<!-->", i) { i += 4 } else { at = .Comment }
                 } else if c == '<' && i + 1 < source.len() && opens_tag(source.byte(i + 1)) {
-                    at = .Tag
+                    at = .TagName
                     tag_from = i + 1
-                    word_from = i + 1
                 }
             }
             .Comment => {
@@ -180,31 +221,42 @@ priv fn read_html(source: str) -> Vec<Piece> fails { mail.Error } {
                     at = .Words
                 }
             }
-            .Tag => {
+            .Value(quote) => if c == quote { at = .BeforeAttribute }
+            _ => {
                 if c == '>' {
                     at = .Words
                     let name = tag_name(source[tag_from..i])
                     if name == "style" || name == "script" {
                         let end = after_closing(source, name, i)
-                        if source[i..end].contains("{{") && name == "script" {
-                            fail bad("template", "has a field inside <script>, where it cannot be made safe")
-                        }
-                        // CSS may hold `{{` of its own, so <style> is kept as it is.
+                        check_raw_text(source[i..end], name)?
                         i = end
                         continue
                     }
-                } else if c == '"' || c == '\'' {
-                    attribute_name = source[word_from..i].trim().replace("=", "").trim().lower()
-                    at = .Value { quote: c }
-                    value_from = i + 1
-                } else if is_space(c) && !only_spaces_until_equals(source, i) && !after_equals(source, i) {
-                    word_from = i + 1
-                }
-            }
-            .Value(quote) => {
-                if c == quote {
-                    at = .Tag
-                    word_from = i + 1
+                } else if at == Where.BareValue {
+                    if is_space(c) { at = .BeforeAttribute }
+                } else if at == Where.BeforeValue {
+                    if c == '"' || c == '\'' {
+                        at = .Value { quote: c }
+                        value_from = i + 1
+                    } else if !is_space(c) {
+                        at = .BareValue
+                    }
+                } else if c == '=' && (at == Where.AttributeName || at == Where.AfterAttributeName) {
+                    if at == Where.AttributeName { attribute_name = source[attribute_from..i].lower() }
+                    at = .BeforeValue
+                } else if c == '/' {
+                    // It comes first in a closing tag, and between attributes it counts as a space.
+                    if i > tag_from { at = .BeforeAttribute }
+                } else if is_space(c) {
+                    if at == Where.AttributeName {
+                        attribute_name = source[attribute_from..i].lower()
+                        at = .AfterAttributeName
+                    } else if at == Where.TagName {
+                        at = .BeforeAttribute
+                    }
+                } else if at == Where.BeforeAttribute || at == Where.AfterAttributeName {
+                    at = .AttributeName
+                    attribute_from = i
                 }
             }
         }
@@ -214,20 +266,25 @@ priv fn read_html(source: str) -> Vec<Piece> fails { mail.Error } {
     pieces
 }
 
-/// Spaces around `=` belong to the attribute: `href = "..."`.
-priv fn only_spaces_until_equals(source: str, from: u64) -> bool {
-    let i = from
-    while i < source.len() && is_space(source.byte(i)) { i += 1 }
-    i < source.len() && source.byte(i) == '='
+/// The insides of <style> and <script> are kept as they are, so a field there would never be filled.
+priv fn check_raw_text(inside: str, tag: str) fails { mail.Error } {
+    if tag == "script" && inside.contains("{{") {
+        fail bad("template", "has a field inside <script>, where it cannot be made safe")
+    }
+    let from: u64 = 0
+    while (try inside.find_from("{{", from)).ok() is .Some(at) {
+        // CSS may hold `{{` of its own.
+        if (try read_field(inside, at)) is .Ok(hole) {
+            fail bad("template", "has {{${hole.name}}} inside <style>. Put it in a style attribute")
+        }
+        from = at + 2
+    }
 }
 
-priv fn after_equals(source: str, from: u64) -> bool {
-    let i = from
-    while i > 0 && is_space(source.byte(i)) { i -= 1 }
-    source.byte(i) == '='
-}
+/// What a browser takes for a tag after `<`. In `I <3 you` it is only a character.
+priv fn opens_tag(c: u8) -> bool { is_letter(c) || c == '/' || c == '!' || c == '?' }
 
-priv fn opens_tag(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '/' || c == '!' }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
 priv fn starts_at(source: str, mark: str, at: u64) -> bool {
     // Bytes, not a slice: `at` can be inside a character.
@@ -256,29 +313,52 @@ priv fn read_field(source: str, from: u64) -> Hole fails { mail.Error } {
     Hole { name, markup, end: end + close.len() }
 }
 
-priv fn field_place(hole: Hole, at: Where, attribute: str, starts_value: bool) -> Place fails { mail.Error } {
-    if hole.markup {
-        if at == Where.Words { return .Markup }
-        fail bad("template", "has {{{${hole.name}}}} inside a tag, where only {{${hole.name}}} is safe")
+priv fn field_place(hole: Hole, at: Where) -> Place fails { mail.Error } {
+    if at == Where.Words { return if hole.markup { .Markup } else { .Words } }
+    if hole.markup { fail bad("template", "has {{{${hole.name}}}} inside a tag, where only {{${hole.name}}} is safe") }
+    if at == Where.Comment { fail bad("template", "has {{${hole.name}}} in a comment") }
+    fail bad("template", "has {{${hole.name}}} in a tag but outside quotes")
+}
+
+/// Attributes whose value is only shown or measured, so escaping makes any value safe. Everything
+/// else is refused, because new attributes that load or run something keep appearing.
+priv const PLAIN: [str; 46] = [
+    "abbr", "align", "alt", "arcsize", "axis", "bgcolor", "border", "bordercolor", "cellpadding", "cellspacing",
+    "class", "color", "cols", "colspan", "content", "coordsize", "datetime", "dir", "face", "fillcolor",
+    "headers", "height", "hspace", "id", "label", "lang", "name", "nowrap", "opacity", "placeholder",
+    "property", "rel", "role", "rows", "rowspan", "scope", "size", "strokecolor", "strokeweight", "summary",
+    "target", "title", "valign", "value", "vspace", "width",
+]
+
+/// The place of a field in a quoted value. `before` is what the value has ahead of it.
+priv fn value_place(source: str, hole: Hole, tag_from: u64, attribute: str, before: str, quote: u8) -> Place fails { mail.Error } {
+    if attribute == "style" { return .Style }
+    if attribute == "href" || attribute.ends_with(":href") || attribute == "action" || attribute == "formaction" || attribute == "cite" {
+        return address_place(hole, before, quote, .Link)?
     }
-    match at {
-        .Words => .Words
-        .Tag => fail bad("template", "has {{${hole.name}}} in a tag but outside quotes")
-        .Comment => fail bad("template", "has {{${hole.name}}} in a comment")
-        .Value(_) => {
-            if attribute.starts_with("on") || attribute == "srcdoc" || attribute == "srcset" {
-                fail bad("template", "has {{${hole.name}}} in $attribute, where it cannot be made safe")
-            }
-            if attribute == "style" { return .Style }
-            if attribute == "href" || attribute == "action" || attribute == "formaction" {
-                return if starts_value { .Link } else { .LinkPart }
-            }
-            if attribute == "src" || attribute == "background" || attribute == "poster" {
-                return if starts_value { .Picture } else { .LinkPart }
-            }
-            .Attribute
-        }
+    if attribute == "src" || attribute == "background" || attribute == "poster" {
+        return address_place(hole, before, quote, .Picture)?
     }
+    let plain = attribute.starts_with("data-") || attribute.starts_with("aria-") || attribute.starts_with("item")
+    for one in PLAIN {
+        if attribute == one { plain = true }
+    }
+    // `<meta http-equiv="refresh" content="...">` opens an address.
+    let tag = source[tag_from..tag_end(source, tag_from)].lower()
+    if !plain || (attribute == "content" && tag.contains("http-equiv")) {
+        fail bad("template", "has {{${hole.name}}} in $attribute, where it cannot be made safe")
+    }
+    .Attribute
+}
+
+/// `whole` when the field starts the address.
+priv fn address_place(hole: Hole, before: str, quote: u8, whole: Place) -> Place fails { mail.Error } {
+    let start = address_start(before)
+    if start.is_empty() { return whole }
+    for scheme in ["javascript:", "vbscript:", "data:"] {
+        if start.starts_with(scheme) { fail bad("template", "has {{${hole.name}}} in a $scheme address, where it could run") }
+    }
+    .LinkPart(quote)
 }
 
 priv fn read_text_version(source: str) -> Vec<Piece> fails { mail.Error } {

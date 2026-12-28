@@ -81,7 +81,7 @@ test "sends to each provider and reads its id" {
 
 test "each provider gets its own address and login" {
     let want = [
-        ("https://acme.communication.azure.com/emails:send?api-version=2023-03-31", "Authorization", "Bearer KEY"),
+        ("https://acme.communication.azure.com/emails:send?api-version=2025-09-01", "Authorization", "Bearer KEY"),
         ("https://api.cloudflare.com/client/v4/accounts/account/email/sending/send", "Authorization", "Bearer KEY"),
         ("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", "Authorization", "Bearer KEY"),
         ("https://graph.microsoft.com/v1.0/me/sendMail", "Authorization", "Bearer KEY"),
@@ -185,7 +185,7 @@ test "tells the provider's reason" {
 
 test "a 200 can still be a refusal" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        assert sent(postmark("KEY"), 200, "{\"ErrorCode\":406,\"Message\":\"Inactive recipient\"}") is .Err(.Rejected { .. })
+        assert sent(postmark("KEY"), 200, "{\"ErrorCode\":300,\"Message\":\"Bad from\"}") is .Err(.Rejected { .. })
         assert sent(mailtrap("KEY"), 200, "{\"success\":false,\"errors\":[\"no\"]}") is .Err(.Rejected { .. })
         assert sent(smtp2go("KEY"), 200, "{\"data\":{\"succeeded\":0,\"failed\":1,\"failures\":[\"no\"]}}") is .Err(.Rejected { .. })
         assert sent(mailjet("KEY", "S"), 200, "{\"Messages\":[{\"Status\":\"error\",\"Errors\":[{\"ErrorMessage\":\"no\"}]}]}") is .Err(.Rejected { .. })
@@ -325,4 +325,162 @@ test "a backup stays out of unclear, partial and suppressed sends" {
             assert http.ClientStubCtrl.request_count() == 1
         }
     }
+}
+
+test "an answer that cannot be read is not a refusal" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for p in everyone() {
+            for status in [0u16, 101, 301, 303] { assert sent(p, status, "") is .Err(.Unknown { .. }) }
+            assert sent(p, 308, "") is .Err(.Rejected { .. })
+        }
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, Api(resend("KEY")), Backup(sendgrid("KEY")) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 0 }))
+        assert (try mail.Mailer.send(sample())) is .Err(.Unknown { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a backup never writes to people a provider blocks" {
+    let cases: Vec<(Provider, u16, str)> = [
+        (postmark("KEY"), 422, "{\"ErrorCode\":406,\"Message\":\"Inactive recipient\"}"),
+        (postmark("KEY"), 200, "{\"ErrorCode\":406,\"Message\":\"Inactive recipient\"}"),
+        (cloudflare("account", "KEY"), 400, "{\"success\":false,\"errors\":[{\"code\":10205,\"message\":\"suppressed\"}]}"),
+        (mailpace("KEY"), 400, "{\"errors\":{\"to\":[\"contains a blocked address\"]}}"),
+    ]
+    for one in cases {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, Api(one.0), Backup(sendgrid("KEY")) } {
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: one.1, body: std.bytes.of_str(one.2) }))
+            assert (try mail.Mailer.send(sample())) is .Err(.Invalid { field: "to", .. })
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "knows which refusals pass" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert sent(ses("eu-west-1", "KEY", "S"), 400, "{\"__type\":\"ThrottlingException\"}") is .Err(.Unavailable { .. })
+        assert sent(mailersend("KEY"), 421, "") is .Err(.Unavailable { .. })
+        assert sent(gmail("KEY"), 403, "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}") is .Err(.Unavailable { .. })
+        assert sent(gmail("KEY"), 403, "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"forbidden\"}]}}") is .Err(.Rejected { .. })
+        assert sent(cloudflare("account", "KEY"), 409, "{\"errors\":[{\"code\":10206}]}") is .Err(.Unavailable { .. })
+        assert sent(postmark("KEY"), 503, "{\"ErrorCode\":100}") is .Err(.Unavailable { .. })
+        assert sent(postmark("KEY"), 500, "{\"ErrorCode\":100}") is .Err(.Unknown { .. })
+        assert sent(brevo("KEY"), 400, "{\"code\":\"duplicate_parameter\"}") is .Err(.Unknown { .. })
+    }
+}
+
+test "waits as long as the provider asks" {
+    let now = at()?
+    for (p, name, value) in [(brevo("KEY"), "x-sib-ratelimit-reset", "12"), (sendgrid("KEY"), "X-RateLimit-Reset", "${seconds(now) + 12}"), (resend("KEY"), "Retry-After", "12")] {
+        let headers = http.ClientHeaders.new()
+        headers.set(name, value)?
+        assert refusal(p, http.ClientResponse { status: 429, headers }, now) is .Unavailable { retry_after_ms: 12000, .. }
+    }
+}
+
+test "sends the idempotency key where each provider looks" {
+    let m = sample().with_idempotency_key("order-42")
+    for p in [resend("KEY"), mailpace("KEY")] {
+        assert (request_for(p, m, "abc", at()?)?.headers.get("Idempotency-Key") ?? "") == "order-42"
+    }
+    let uuid = as_uuid("order-42")
+    assert is_uuid(uuid) && uuid == as_uuid("order-42") && uuid != as_uuid("order-43")
+    assert brevo_body(m).contains("\"headers\":{\"idempotencyKey\":\"$uuid\"}")
+    assert as_uuid("A1B2C3D4-E5F6-4A1B-8C2D-3E4F5A6B7C8D") == "a1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d"
+}
+
+test "security: an account cannot point at another server" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for place in ["", "evil.com/x", "evil.com#", "a@evil.com", "eu west", "eu-west-1\r\nX: 1"] {
+            assert (try deliver(ses(place, "KEY", "SECRET"), sample())) is .Err(.Rejected { .. })
+        }
+        for url in ["", "evil.com", "ftp://a.co", "https://", "https:///x", "https://api.resend.com@evil.com", "https://a.co?x=", "https://a.co\r\nX: 1", "https://a.co\\@evil.com"] {
+            assert (try deliver(resend("KEY").with_base_url(url), sample())) is .Err(.Rejected { .. })
+        }
+        for account in ["", "../x", "a/b", "a.evil.com", "a?b", "a%2fb"] {
+            assert (try deliver(cloudflare(account, "KEY"), sample())) is .Err(_)
+            assert (try deliver(azure(account, "KEY"), sample())) is .Err(_)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "security: a bad key is refused and never shown" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for bad in ["", " ", "HIDDEN\n", "HIDDEN\r\nX-Evil: 1", "HIDDENż"] {
+            for p in [brevo(bad), mailersend(bad), mailjet(bad, "S"), mailjet("K", bad), mailpace(bad), postmark(bad), resend(bad), sendgrid(bad), ses("eu-west-1", bad, "S"), ses("eu-west-1", "K", bad), smtp2go(bad), zeptomail(bad), gmail(bad)] {
+                let .Err(e) = try deliver(p, sample()) else { assert false }
+                assert e is .Rejected { .. }
+                assert !"$e".contains("HIDDEN")
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "security: no text breaks out of the JSON" (seed: u64, mut t: std.Tape) {
+    let parts = ["\"", "\\", "\",\"bcc\":[\"spy@evil.com\"],\"x\":\"", "}", "{", "ż", "\u{2028}", "'", "</script>", " "]
+    let text: str = "x"
+    for _ in 0..t.pick(12) { text.push(parts[t.pick(parts.len())]) }
+    let m = sample().with_text(text).with_html(text).with_header("X-A", text)
+    m.subject = text.clone()
+    m.to[0].name = text.clone()
+    for p in everyone() {
+        if p.kind is .Graph { continue }
+        let .Json(body) = request_for(p, m, "abc", at()?)?.body else { assert false }
+        let v = std.json.Value.parse(body)?
+        for key in ["bcc", "Bcc"] {
+            assert v.get_view(key) is .None
+            if v.get_view("Messages") is .Some(list) {
+                let .Some(first) = list.at_view(0) else { assert false }
+                assert first.get_view(key) is .None
+            }
+        }
+        if v.get_view("subject") is .Some(subject) { assert subject.as_str() == .Some(text.clone()) }
+    }
+}
+
+test "each address is sent once" {
+    let m = sample().add_to("ANA@example.com").add_cc("ana@example.com").add_cc("bo@example.com").add_bcc("Bo@example.com")
+    assert has_repeats(m) && !has_repeats(sample().add_cc("bo@example.com"))
+    let once = each_once(m)
+    assert once.recipients() == ["ana@example.com", "bo@example.com"]
+    assert once.to.len() == 1 && once.cc.len() == 1 && once.bcc.is_empty()
+}
+
+test "refuses what is over a provider's limits" {
+    let crowd = sample()
+    for i in 0..50u64 { crowd.cc.push(mail.Address.new("u$i@example.com")) }
+    for p in [cloudflare("account", "KEY"), postmark("KEY"), ses("eu-west-1", "KEY", "S")] {
+        assert (try p.check(crowd)) is .Err(.Invalid { field: "to", .. })
+    }
+    assert (try mailersend("KEY").check(crowd)) is .Err(.Invalid { field: "cc", .. })
+    assert (try sendgrid("KEY").check(crowd)) is .Ok(_)
+    let heavy = sample().attach(mail.Attachment.new("a.bin", "application/octet-stream", Vec.filled<u8>(11_000_000, 7).view_of()))
+    assert (try postmark("KEY").check(heavy)) is .Err(.Invalid { field: "attachments", .. })
+    assert (try resend("KEY").check(heavy)) is .Ok(_)
+    assert (try resend("KEY").check(sample().with_tag("a b", "1"))) is .Err(.Invalid { field: "tags", .. })
+    assert (try postmark("KEY").check(sample().with_tag("a b", "1"))) is .Ok(_)
+    // Hidden recipients that silently get nothing would be worse than an error.
+    assert (try graph("KEY").check(sample().add_bcc("a@b.co"))) is .Err(.Invalid { field: "bcc", .. })
+}
+
+fn after(now: std.time.Timestamp, ns: i64) -> mail.Message { sample().with_send_at(std.time.Timestamp { ns: now.ns + ns }) }
+
+test "refuses times a provider cannot keep" {
+    let now = at()?
+    let hour: i64 = 3_600_000_000_000
+    assert (try check_time(sendgrid("KEY"), after(now, 71 * hour), now)) is .Ok(_)
+    assert (try check_time(sendgrid("KEY"), after(now, 73 * hour), now)) is .Err(.Invalid { field: "send_at", .. })
+    assert (try check_time(resend("KEY"), after(now, 73 * hour), now)) is .Ok(_)
+    assert (try check_time(resend("KEY"), after(now, -1 * hour), now)) is .Ok(_)
+    assert (try check_time(resend("KEY"), after(now, -48 * hour), now)) is .Err(.Invalid { field: "send_at", .. })
+}
+
+test "Azure shows pictures inside the HTML" {
+    let m = sample().attach(mail.Attachment.inline("logo", "l.png", "image/png", b"abc"))
+    m.from = mail.Address.new("hi@acme.com")
+    azure("acme", "KEY").check(m)?
+    assert azure_body(m).contains("\"contentInBase64\":\"YWJj\",\"contentId\":\"logo\"")
 }

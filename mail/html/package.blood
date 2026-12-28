@@ -1,7 +1,7 @@
 /// HTML for email: ready-made blocks, your own templates with fields, and the plain-text version.
 Package {
     name: "mail.html"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock]
     deps: [
         Dep { name: "mail", caps: [.Clock] }

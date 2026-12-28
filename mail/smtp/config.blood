@@ -37,9 +37,10 @@ pub fn Config.with_login(move c: Config, user: str, password: str) -> Config {
     c
 }
 
-pub fn Config.with_starttls(move c: Config, port: u16 = 587) -> Config {
+/// On port 587, unless you name one here or did in `with_port`.
+pub fn Config.with_starttls(move c: Config, port: u16 = 0) -> Config {
     c.security = .StartTls
-    c.port = port
+    if port != 0 { c.port = port } else if c.port == 465 { c.port = 587 }
     c
 }
 
@@ -71,6 +72,15 @@ priv fn check_config(c: Config) fails { mail.Error } {
         for i in 0..text.len() {
             if text.byte(i) <= ' ' || text.byte(i) > 126 { fail refused("the SMTP host or hello has a character it cannot have") }
         }
+    }
+    if c.host.contains("/") || c.host.contains("@") || c.host.contains("\\") { fail refused("the SMTP host is a name such as smtp.example.com, not a link") }
+    if c.host.contains(":") && (try std.sys.IpAddr.parse(c.host)) is .Err(_) {
+        fail refused("the SMTP host has a : in it. Set the port with with_port")
+    }
+    if c.port == 0 { fail refused("the SMTP port is 0") }
+    if c.timeout_ms == 0 { fail refused("the SMTP timeout is 0, so nothing could be sent") }
+    if c.user.is_empty() && !c.password.expose().is_empty() {
+        fail refused("the SMTP login has a password but no user, so it would send without logging in")
     }
     if c.user.contains("\0") || c.password.expose().contains("\0") { fail refused("the SMTP login has a zero byte") }
     let local = c.host == "localhost" || c.host == "::1"

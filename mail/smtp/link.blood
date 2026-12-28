@@ -32,11 +32,14 @@ priv fn connect(host: str, port: u16, deadline: u64) -> Link
         try { std.sys.Dns.resolve(host)? } catch { _ => fail broken("its address was not found") }
     }
     let last = broken("its address was not found")
-    for text in addresses {
-        if (try std.sys.IpAddr.parse(text)) is .Ok(ip) {
+    for i in 0..addresses.len() {
+        if (try std.sys.IpAddr.parse(addresses[i])) is .Ok(ip) {
             let now = std.sys.Clock.now()
             if now >= deadline { fail broken("it did not answer in time") }
             let left = deadline - now
+            // An address that never answers must leave time for the ones after it.
+            let after = addresses.len() - i - 1
+            if after > 0 { left = std.num.min<u64>(left / (after + 1), 5_000_000_000) }
             let wait = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
             match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(wait))) {
                 .Ok(fd) => return open_link(move fd, deadline)?

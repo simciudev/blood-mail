@@ -1,7 +1,7 @@
 /// Sends `mail` messages through email providers over HTTPS.
 Package {
     name: "mail.api"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "mail", caps: [.Clock] }

@@ -172,3 +172,138 @@ test "does not wait longer than allowed" {
         assert Count.count() == 1
     }
 }
+
+/// Strings an attacker would try in any field that takes text.
+fn hostile() -> Vec<str> {
+    [
+        "x\r\nBcc: spy@evil.com",
+        "x\nBcc: spy@evil.com",
+        "x\rBcc: spy@evil.com",
+        "x\r\n\r\n<script>",
+        "x\0y",
+        "x\u{85}Bcc: spy@evil.com",
+        "x\u{1b}[2J",
+    ]
+}
+
+test "security: no field takes a line break or a control character" {
+    for bad in hostile() {
+        let titled = sample()
+        titled.subject = bad.clone()
+        assert field_of(titled) == "subject"
+        let named = sample()
+        named.from = Address.named(bad, "hi@acme.com")
+        assert field_of(named) == "from"
+        let to = sample()
+        to.to.push(Address.named(bad, "a@b.co"))
+        assert field_of(to) == "to"
+        assert field_of(sample().add_cc(bad)) == "cc"
+        assert field_of(sample().add_bcc("a@b.co$bad")) == "bcc"
+        assert field_of(sample().add_reply_to("$bad@b.co")) == "reply_to"
+        assert field_of(sample().with_header("X-A", bad)) == "headers"
+        assert field_of(sample().with_header(bad, "1")) == "headers"
+        assert field_of(sample().with_tag(bad, "1")) == "tags"
+        assert field_of(sample().with_tag("a", bad)) == "tags"
+        assert field_of(sample().with_idempotency_key(bad)) == "idempotency_key"
+        let data = std.bytes.of_str("x")
+        assert field_of(sample().attach(Attachment.new(bad, "text/plain", data))) == "attachments"
+        assert field_of(sample().attach(Attachment.new("a.txt", "text/$bad", data))) == "attachments"
+        assert field_of(sample().attach(Attachment.inline(bad, "a.png", "image/png", data))) == "attachments"
+    }
+}
+
+test "security: custom headers cannot set recipients or the sender" {
+    for name in ["To", "cc", "BCC", "From", "Sender", "Reply-To", "Return-Path", "Resent-To", "resent-bcc", "Content-Type", "Content-ID", "MIME-Version"] {
+        assert field_of(sample().with_header(name, "x")) == "headers"
+    }
+}
+
+test "security: whatever passes the check adds no header" (seed: u64, mut t: std.Tape) {
+    let parts = ["a", " ", "\r", "\n", "\r\n", "Bcc: spy@evil.com", ":", "\"", "\\", "<", ">", "@", ",", "=?utf-8?Q?a?=", "ż", "\u{85}", "\u{2028}", "\0", "."]
+    let any: Vec<str> = [""]
+    for _ in 0..4u64 {
+        let s: str = "x"
+        for _ in 0..t.pick(8) { s.push(parts[t.pick(parts.len())]) }
+        any.push(s)
+    }
+    let m = Message.new("hi@acme.com", "ana@example.com", any[1]).with_text(any[2]).with_header("X-A", any[3])
+        .attach(Attachment.new(any[4], "text/plain", b"x"))
+    m.to[0].name = any[2].clone()
+    m.from.name = any[4].clone()
+    let raw = encoded(m) ?? return
+    let head = raw[0..raw.find("\r\n\r\n")?].clone()
+    let known = ["Date", "From", "To", "Subject", "Message-ID", "X-A", "MIME-Version", "Content-Type"]
+    let seen: u64 = 0
+    for line in head.split("\r\n") {
+        if line.starts_with(" ") { continue }
+        assert line.starts_with("${known[seen]}: ")
+        seen += 1
+    }
+    assert seen == known.len()
+}
+
+test "security: a file name cannot hide its type" {
+    let data = std.bytes.of_str("x")
+    assert field_of(sample().attach(Attachment.new("invoice\u{202e}fdp.exe", "application/pdf", data))) == "attachments"
+    assert field_of(sample().attach(Attachment.new("a\u{2066}b.txt", "text/plain", data))) == "attachments"
+    assert field_of(sample().attach(Attachment.new("..", "text/plain", data))) == "attachments"
+    assert field_of(sample().attach(Attachment.new("umowa — ąę.pdf", "application/pdf", data))) == "ok"
+}
+
+test "security: the name of a message cannot add a header" {
+    let at = std.time.parse_rfc3339("2026-12-27T09:05:03Z")?
+    for bad in ["", "a\r\nBcc: spy@evil.com", "a b", "a>"] {
+        assert (try encode(sample(), bad, at)) is .Err(.Invalid { field: "unique", .. })
+    }
+}
+
+test "refuses domains and dots that cannot exist" {
+    for bad in [".a@b.co", "a.@b.co", "a@-b.co", "a@b-.co", "a@b.co/x", "a@b?c.co", "a@b#c", "a@${"x".repeat(64)}.co"] {
+        assert field_of(sample().add_cc(bad)) == "cc"
+    }
+    for good in ["first.last+tag@sub.example.co.uk", "o'brien@example.com", "a_b-c@xn--bcher-kva.example", "dev@localhost", "1@2.co"] {
+        assert field_of(sample().add_cc(good)) == "ok"
+    }
+}
+
+test "reads quoted names with brackets and escaped quotes" {
+    assert Address.new("\"A <B>\" <a@b.co>") == Address { email: "a@b.co", name: "A <B>" }
+    let odd = Address.named("K \\ \"A\"", "a@b.co")
+    assert Address.new(odd.display()) == odd
+    // Only the last address counts as one, so two in a row are refused.
+    assert field_of(sample().add_cc("Ana <a@b.co> <spy@evil.com>")) == "cc"
+    assert field_of(sample().add_cc("\"Ana\" <a@b.co> <spy@evil.com>")) == "cc"
+}
+
+test "no line is longer than mail servers take" {
+    let long = "x".repeat(1200)
+    assert field_of(sample().with_header("X-${long}", "1")) == "headers"
+    assert field_of(sample().with_header("X-A", long)) == "headers"
+    assert field_of(sample().attach(Attachment.inline(long, "a.png", "image/png", b"x"))) == "attachments"
+    assert field_of(sample().attach(Attachment.new("a.png", "image/$long", b"x"))) == "attachments"
+    for subject in [long.clone(), "a${" ".repeat(2000)}b", "a b ".repeat(600)] {
+        let m = sample().with_header("X-${"a".repeat(74)}", "ż".repeat(400))
+        m.subject = subject.clone()
+        for line in encoded(m)?.split("\r\n") { assert line.len() <= 998 }
+    }
+}
+
+test "leaves links in headers alone" {
+    let raw = encoded(sample().with_header("List-Unsubscribe", "<https://a.co/u?t=?x>"))?
+    assert raw.contains("List-Unsubscribe: <https://a.co/u?t=?x>\r\n")
+}
+
+test "refuses two pictures with one content id" {
+    let logo = Attachment.inline("logo", "a.png", "image/png", b"x")
+    assert field_of(sample().attach(logo.clone())) == "ok"
+    assert field_of(sample().attach(logo.clone()).attach(logo.clone())) == "attachments"
+}
+
+test "stops trying when the time is up" {
+    let busy = Error.Unavailable { detail: "busy", retry_after_ms: 0 }
+    provide { std.sys.Clock.Test, Flaky(9, busy), Mailer.Retry(RetryPolicy { attempts: 9, first_ms: 1000, total_ms: 4000 }) } {
+        assert (try Mailer.send(sample())) == .Err(busy.clone())
+        // At 0, 1 and 3 seconds. The next would be at 7.
+        assert Count.count() == 3
+    }
+}

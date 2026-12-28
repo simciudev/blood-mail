@@ -72,6 +72,9 @@ pub struct RetryPolicy {
     pub attempts: u32 = 3
     pub first_ms: u64 = 500
     pub max_ms: u64 = 30_000
+    /// No try starts later than this after the first one did. A try under way still ends by its
+    /// own timeout.
+    pub total_ms: u64 = 60_000
 }
 
 /// Tries again after `Unavailable`, when the message certainly did not go. Never after `Unknown`,
@@ -83,6 +86,7 @@ pub layer Mailer.Retry(policy: RetryPolicy): Mailer needs { Mailer, std.sys.Cloc
 }
 
 priv fn send_with_retry(message: Message, policy: RetryPolicy) -> Receipt needs { Mailer, std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
     let wait = policy.first_ms
     let tried: u32 = 1
     while true {
@@ -93,11 +97,13 @@ priv fn send_with_retry(message: Message, policy: RetryPolicy) -> Receipt needs 
                 // A server that asks for longer than we may wait gets no second try.
                 if tried >= policy.attempts || retry_after_ms > policy.max_ms { fail e }
                 let pause = std.num.min<u64>(std.num.max<u64>(wait, retry_after_ms), policy.max_ms)
+                let spent = std.u64.saturating_sub(std.sys.Clock.now(), start) / 1_000_000
+                if std.u64.saturating_add(spent, pause) > policy.total_ms { fail e }
                 std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
             }
         }
         tried += 1
-        wait = std.num.min<u64>(wait * 2, policy.max_ms)
+        wait = std.num.min<u64>(std.u64.saturating_mul(wait, 2), policy.max_ms)
     }
     fail Error.Unavailable { detail: "no attempt was allowed", retry_after_ms: 0 }
 }

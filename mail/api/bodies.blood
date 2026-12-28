@@ -58,11 +58,11 @@ priv fn first_reply_to(mut w: std.json.Writer, key: str, m: mail.Message, s: Spe
 }
 
 /// `{"X-Name": "value"}`
-priv fn header_object(mut w: std.json.Writer, key: str, m: mail.Message) {
-    if m.headers.is_empty() { return }
+priv fn header_object(mut w: std.json.Writer, key: str, headers: Vec<mail.Header>) {
+    if headers.is_empty() { return }
     w.key(key)
     w.object({ mut w =>
-        for h in m.headers { field(mut w, h.name, h.value) }
+        for h in headers { field(mut w, h.name, h.value) }
     })
 }
 
@@ -81,7 +81,15 @@ priv fn header_list(mut w: std.json.Writer, key: str, name: str, value: str, m: 
 }
 
 /// Labels for APIs whose tags are one word: the value, or the name of a tag without one.
-priv fn tag_words(m: mail.Message) -> Vec<str> { [if t.value.is_empty() { t.name.clone() } else { t.value.clone() } for t in m.tags] }
+/// Each comes once, because SendGrid refuses a label it has twice.
+priv fn tag_words(m: mail.Message) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in m.tags {
+        let word = if t.value.is_empty() { t.name.clone() } else { t.value.clone() }
+        if !out.contains(word) { out.push(word) }
+    }
+    out
+}
 
 priv fn tag_array(mut w: std.json.Writer, key: str, m: mail.Message) {
     if m.tags.is_empty() { return }
@@ -124,7 +132,7 @@ priv fn resend_body(m: mail.Message) -> str {
         field(mut w, "subject", m.subject)
         field_if(mut w, "html", m.html)
         field_if(mut w, "text", m.text)
-        header_object(mut w, "headers", m)
+        header_object(mut w, "headers", m.headers)
         files(mut w, "attachments", m, { _ => true }, { mut w, a =>
             field(mut w, "filename", a.name)
             field(mut w, "content", base64(a))
@@ -193,7 +201,7 @@ priv fn sendgrid_body(m: mail.Message) -> str {
                 }
             }
         })
-        header_object(mut w, "headers", m)
+        header_object(mut w, "headers", m.headers)
         tag_array(mut w, "categories", m)
         files(mut w, "attachments", m, { _ => true }, { mut w, a => typed_file(mut w, a) })
         if m.send_at is .Some(at) {
@@ -223,7 +231,7 @@ priv fn mailtrap_body(m: mail.Message) -> str {
         field(mut w, "subject", m.subject)
         field_if(mut w, "html", m.html)
         field_if(mut w, "text", m.text)
-        header_object(mut w, "headers", m)
+        header_object(mut w, "headers", m.headers)
         first_tag(mut w, "category", m)
         files(mut w, "attachments", m, { _ => true }, { mut w, a => typed_file(mut w, a) })
     })
@@ -240,7 +248,10 @@ priv fn brevo_body(m: mail.Message) -> str {
         field(mut w, "subject", m.subject)
         field_if(mut w, "htmlContent", m.html)
         field_if(mut w, "textContent", m.text)
-        header_object(mut w, "headers", m)
+        let extra = m.headers.clone()
+        // Brevo reads the key from the headers of the message, and only takes a UUID.
+        if !m.idempotency_key.is_empty() && !has_header(m, "idempotencyKey") { extra.push(mail.Header { name: "idempotencyKey", value: as_uuid(m.idempotency_key) }) }
+        header_object(mut w, "headers", extra)
         tag_array(mut w, "tags", m)
         files(mut w, "attachment", m, { _ => true }, { mut w, a =>
             field(mut w, "name", a.name)
@@ -248,6 +259,35 @@ priv fn brevo_body(m: mail.Message) -> str {
         })
         if m.send_at is .Some(at) { field(mut w, "scheduledAt", std.time.format_rfc3339(at)) }
     })
+}
+
+priv fn has_header(m: mail.Message, name: str) -> bool {
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return true }
+    }
+    false
+}
+
+/// `key` when it is a UUID, and otherwise the same UUID for the same key every time.
+priv fn as_uuid(key: str) -> str {
+    let given = key.lower()
+    if is_uuid(given) { return given }
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    let bytes = digest[0..16].to_vec()
+    // Version 5 and the usual variant, which some checks look for.
+    bytes[6] = bytes[6] % 16 + 0x50
+    bytes[8] = bytes[8] % 64 + 0x80
+    let hex = std.enc.hex_str(bytes.view_of())
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36u64 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (s.byte(i) == '-') || (!dash && !std.text.is_ascii_hexdigit(s.byte(i))) { return false }
+    }
+    true
 }
 
 priv fn mailersend_body(m: mail.Message) -> str {
@@ -290,7 +330,7 @@ priv fn mailjet_body(m: mail.Message) -> str {
                 field(mut w, "Subject", m.subject)
                 field_if(mut w, "HTMLPart", m.html)
                 field_if(mut w, "TextPart", m.text)
-                header_object(mut w, "Headers", m)
+                header_object(mut w, "Headers", m.headers)
                 first_tag(mut w, "CustomCampaign", m)
                 files(mut w, "Attachments", m, { a => !a.is_inline() }, { mut w, a => mailjet_file(mut w, a) })
                 files(mut w, "InlinedAttachments", m, { a => a.is_inline() }, { mut w, a => mailjet_file(mut w, a) })
@@ -365,7 +405,7 @@ priv fn zeptomail_body(m: mail.Message) -> str {
         field(mut w, "subject", m.subject)
         field_if(mut w, "htmlbody", m.html)
         field_if(mut w, "textbody", m.text)
-        header_object(mut w, "mime_headers", m)
+        header_object(mut w, "mime_headers", m.headers)
         files(mut w, "attachments", m, { a => !a.is_inline() }, { mut w, a => zoho_file(mut w, a) })
         files(mut w, "inline_images", m, { a => a.is_inline() }, { mut w, a =>
             zoho_file(mut w, a)
@@ -404,7 +444,7 @@ priv fn cloudflare_body(m: mail.Message) -> str {
         field(mut w, "subject", m.subject)
         field_if(mut w, "html", m.html)
         field_if(mut w, "text", m.text)
-        header_object(mut w, "headers", m)
+        header_object(mut w, "headers", m.headers)
         files(mut w, "attachments", m, { _ => true }, { mut w, a => typed_file(mut w, a) })
     })
 }
@@ -425,11 +465,12 @@ priv fn azure_body(m: mail.Message) -> str {
             field_if(mut w, "html", m.html)
         })
         objects(mut w, "replyTo", m.reply_to, .Azure)
-        header_object(mut w, "headers", m)
+        header_object(mut w, "headers", m.headers)
         files(mut w, "attachments", m, { _ => true }, { mut w, a =>
             field(mut w, "name", a.name)
             field(mut w, "contentType", a.content_type)
             field(mut w, "contentInBase64", base64(a))
+            field_if(mut w, "contentId", a.content_id)
         })
     })
 }

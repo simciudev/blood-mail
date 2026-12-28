@@ -15,6 +15,7 @@ priv fn take_reply(mut buffer: std.bytes.Bytes) -> Option<Reply> fails { mail.Er
     let bytes = buffer.view_of().to_vec()
     let lines: Vec<str> = []
     let from: u64 = 0
+    let first: u64 = 0
     while true {
         let end = std.bytes.find(bytes.view_of(), from, bytes.len(), "\n")
         if end >= bytes.len() {
@@ -31,6 +32,9 @@ priv fn take_reply(mut buffer: std.bytes.Bytes) -> Option<Reply> fails { mail.Er
         if line.len() < 3 || (line.len() > 3 && line.byte(3) != ' ' && line.byte(3) != '-') { fail odd() }
         let code = std.num.parse_u64(line[0..3]) ?? fail odd()
         if code < 200 || code > 599 { fail odd() }
+        // One reply has one code on all its lines.
+        if !lines.is_empty() && code != first { fail odd() }
+        first = code
         lines.push(if line.len() > 4 { line[4..line.len()].clone() } else { "" })
         from = end + 1
         if line.len() == 3 || line.byte(3) == ' ' {
@@ -73,6 +77,8 @@ priv enum Step {
     Send { bytes: Vec<u8> }
     /// Switch to TLS, then call `Talk.secured`.
     Upgrade
+    /// The answer to a command that already went out comes next.
+    More
     /// Finished, with the server's last words.
     Done { words: str }
 }
@@ -87,6 +93,8 @@ priv struct Talk {
     /// `None` only logs in, to test a configuration.
     envelope: Option<Envelope>
     offers: Vec<str> = []
+    /// The connection failed, rather than the message.
+    broke: bool = false
 }
 
 priv fn talk(c: Config, move envelope: Option<Envelope>) -> Talk {
@@ -151,13 +159,13 @@ priv fn next(mut t: Talk, r: Reply) -> Step fails { mail.Error } {
             envelope_from(mut t)?
         }
         .From => {
-            expect(r, 250, "sender")?
-            next_recipient(mut t, 0)
+            if !is_yes(r) { expect(r, 250, "sender")? }
+            after_recipient(mut t, 0)
         }
         .To(sent) => {
-            // 251 is a server that passes the message on for a recipient that moved.
-            if r.code != 251 { expect(r, 250, "recipient")? }
-            next_recipient(mut t, sent)
+            // 251 and 252 are yes too: the server passes the message on, or cannot tell yet.
+            if !is_yes(r) { expect(r, 250, "recipient")? }
+            after_recipient(mut t, sent)
         }
         .Data => {
             expect(r, 354, "DATA")?
@@ -169,11 +177,15 @@ priv fn next(mut t: Talk, r: Reply) -> Step fails { mail.Error } {
             .Send(bytes)
         }
         .Answer => {
-            expect(r, 250, "message")?
+            // Any 2xx is a yes. Taking one for a no would send the message twice.
+            if r.code >= 300 && r.code < 400 { fail mail.Error.Unknown("the server answered the message with ${r.code}") }
+            if !is_yes(r) { expect(r, 250, "message")? }
             .Done(r.lines[r.lines.len() - 1].clone())
         }
     }
 }
+
+priv fn is_yes(r: Reply) -> bool { r.code >= 200 && r.code < 300 }
 
 priv fn expect(r: Reply, code: u16, what: str) fails { mail.Error } {
     if r.code == code { return }
@@ -213,7 +225,23 @@ priv fn envelope_from(mut t: Talk) -> Step fails { mail.Error } {
     }
     let line = "MAIL FROM:<${e.from}>"
     t.stage = .From
-    command(line)
+    if !pipelining(t) { return command(line) }
+    // RFC 2920: the sender and every recipient in one go. DATA waits for the answers, so one
+    // refused recipient still stops the message.
+    let all: str = "$line\r\n"
+    for to in e.to { all.push("RCPT TO:<$to>\r\n") }
+    .Send(std.bytes.of_str(all))
+}
+
+priv fn pipelining(t: Talk) -> bool { t.offers.contains("PIPELINING") }
+
+priv fn after_recipient(mut t: Talk, sent: u64) -> Step {
+    let .Some(e) = t.envelope else { return .Done("") }
+    if sent < e.to.len() && pipelining(t) {
+        t.stage = .To(sent + 1)
+        return .More
+    }
+    next_recipient(mut t, sent)
 }
 
 priv fn next_recipient(mut t: Talk, sent: u64) -> Step {

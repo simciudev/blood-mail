@@ -1,7 +1,7 @@
 namespace mail
 
 /// Headers a message sets through its own fields, or that belong to the transport.
-priv const RESERVED: [str; 15] = [
+priv const RESERVED: [str; 16] = [
     "from",
     "to",
     "cc",
@@ -17,7 +17,14 @@ priv const RESERVED: [str; 15] = [
     "content-type",
     "content-transfer-encoding",
     "content-disposition",
+    "content-id",
 ]
+
+/// Longest name of a custom header. Names in use are far shorter.
+priv const MAX_HEADER_NAME: u64 = 76
+
+/// Longest piece of a header without a space to fold at. A line may hold 998.
+priv const MAX_HEADER_WORD: u64 = 900
 
 /// Refuses what no mailer may send. Every layer runs it first. Above all it stops header
 /// injection: a line break in a name or a subject could add recipients.
@@ -37,10 +44,18 @@ pub fn check(m: Message) fails { Error } {
             fail invalid("tags", "has an empty name or a control character")
         }
     }
-    if has_control(m.idempotency_key) || m.idempotency_key.len() > 256 {
-        fail invalid("idempotency_key", "has a control character or is longer than 256")
+    if has_control(m.idempotency_key) || !is_ascii(m.idempotency_key) || m.idempotency_key.len() > 256 {
+        fail invalid("idempotency_key", "has a character that is not plain ASCII or is longer than 256")
     }
-    for a in m.attachments { check_attachment(a)? }
+    for i in 0..m.attachments.len() {
+        let a = m.attachments[i]
+        check_attachment(a)?
+        for j in 0..i {
+            if a.is_inline() && a.content_id == m.attachments[j].content_id {
+                fail invalid("attachments", "has the content id ${a.content_id} twice")
+            }
+        }
+    }
 }
 
 priv fn check_addresses(list: Vec<Address>, field: str) fails { Error } {
@@ -54,6 +69,7 @@ priv fn check_address(a: Address, field: str) fails { Error } {
 
 priv fn check_header(h: Header) fails { Error } {
     if h.name.is_empty() { fail invalid("headers", "has an empty name") }
+    if h.name.len() > MAX_HEADER_NAME { fail invalid("headers", "has a name longer than $MAX_HEADER_NAME") }
     for i in 0..h.name.len() {
         let c = h.name.byte(i)
         let fits = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
@@ -63,13 +79,26 @@ priv fn check_header(h: Header) fails { Error } {
     for reserved in RESERVED {
         if name == reserved { fail invalid("headers", "sets ${h.name}, which the message sets itself") }
     }
+    // `Resent-To` and the like name recipients too.
+    if name.starts_with("resent-") { fail invalid("headers", "sets ${h.name}, which belongs to the transport") }
     if has_control(h.value) { fail invalid("headers", "has a line break or a control character in ${h.name}") }
+    if is_ascii(h.value) && longest_word(h.value) > MAX_HEADER_WORD {
+        fail invalid("headers", "has a word in ${h.name} too long for a line")
+    }
 }
 
 priv fn check_attachment(a: Attachment) fails { Error } {
     if a.name.is_empty() || has_control(a.name) || a.name.contains("/") || a.name.contains("\\") {
         fail invalid("attachments", "has a file name that is empty or has a slash or a control character")
     }
+    if a.name.len() > 255 || a.name == "." || a.name == ".." {
+        fail invalid("attachments", "has a file name that no system can save")
+    }
+    if turns_text_around(a.name) {
+        fail invalid("attachments", "has a file name with a hidden character that can disguise its type")
+    }
+    if a.content_type.len() > 127 { fail invalid("attachments", "has a content type longer than 127") }
+    if a.content_id.len() > 127 { fail invalid("attachments", "has a content id longer than 127") }
     let slashes: u64 = 0
     for i in 0..a.content_type.len() {
         let c = a.content_type.byte(i)
@@ -89,10 +118,34 @@ priv fn check_attachment(a: Attachment) fails { Error } {
     }
 }
 
+/// Control characters, with the ones Unicode adds: some programs read U+0085 as a line break.
 priv fn has_control(s: str) -> bool {
     for i in 0..s.len() {
         let c = s.byte(i)
         if c < ' ' || c == 127 { return true }
+        if c == 0xC2 && i + 1 < s.len() && s.byte(i + 1) < 0xA0 { return true }
     }
     false
+}
+
+/// Whether `s` has a character that changes the direction of the text after it: with one,
+/// `invoice<U+202E>fdp.exe` shows as `invoiceexe.pdf`.
+priv fn turns_text_around(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) != 0xE2 || i + 2 >= s.len() { continue }
+        let (b, c) = (s.byte(i + 1), s.byte(i + 2))
+        // U+202A to U+202E, and U+2066 to U+2069.
+        if (b == 0x80 && c >= 0xAA && c <= 0xAE) || (b == 0x81 && c >= 0xA6 && c <= 0xA9) { return true }
+    }
+    false
+}
+
+priv fn longest_word(s: str) -> u64 {
+    let longest: u64 = 0
+    let word: u64 = 0
+    for i in 0..s.len() {
+        word = if s.byte(i) == ' ' { 0 } else { word + 1 }
+        longest = std.num.max<u64>(longest, word)
+    }
+    longest
 }

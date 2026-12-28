@@ -15,6 +15,7 @@ pub layer Backup(provider: Provider): mail.Mailer needs { mail.Mailer, http.Clie
         // Refused first, so that a message only one of the two can carry fails in tests and not
         // on the day the backup is needed.
         provider.check(message)?
+        check_time(provider, message, std.sys.Clock.wall())?
         match (try mail.Mailer.send(message)) {
             .Ok(receipt) => receipt
             .Err(e) => {
@@ -26,12 +27,80 @@ pub layer Backup(provider: Provider): mail.Mailer needs { mail.Mailer, http.Clie
 }
 
 priv fn deliver(p: Provider, m: mail.Message) -> mail.Receipt needs { http.Client, std.sys.Clock, std.sys.Random } fails { mail.Error } {
+    check_account(p)?
     p.check(m)?
-    let request = request_for(p, m, random_name()?, std.sys.Clock.wall())?
+    let now = std.sys.Clock.wall()
+    check_time(p, m, now)?
+    if has_repeats(m) { return deliver(p, each_once(m))? }
+    let request = request_for(p, m, random_name()?, now)?
     match (try http.Client.execute(request)) {
-        .Ok(response) => read_answer(p, response)?
-        .Err(e) => fail lost(p, e)
+        .Ok(response) => read_answer(p, response, now)?
+        .Err(e) => fail lost(p, e, now)
     }
+}
+
+/// Refuses an account that would send a key to the wrong place, or no key at all.
+priv fn check_account(p: Provider) fails { mail.Error } {
+    let name = p.name()
+    let needs_secret = p.kind is .Mailjet | .Ses
+    if !is_key(p.key.expose()) || (needs_secret && !is_key(p.secret.expose())) { fail bad_key(p) }
+    if p.timeout_ms == 0 { fail account_error("the timeout for $name is 0, so nothing could be sent") }
+    let host = if p.base.starts_with("https://") { p.base[8..p.base.len()].clone() } else if p.base.starts_with("http://") {
+        p.base[7..p.base.len()].clone()
+    } else { "" }
+    let fits = !host.is_empty() && !host.starts_with("/")
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c <= ' ' || c > 126 || c == '@' || c == '?' || c == '#' || c == '\\' { fits = false }
+    }
+    if !fits { fail account_error("the address of $name cannot be used: ${p.base}") }
+    if p.kind is .Ses {
+        // It becomes part of the host name, so anything else could name another server.
+        let plain = !p.aws_region.is_empty()
+        for i in 0..p.aws_region.len() {
+            let c = p.aws_region.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' { plain = false }
+        }
+        if !plain { fail account_error("the region of ses is not one such as eu-west-1") }
+    }
+}
+
+priv fn account_error(detail: str) -> mail.Error { .Rejected { status: 0, detail: detail.clone() } }
+
+/// The bad value is a key, so it stays out of the message.
+priv fn bad_key(p: Provider) -> mail.Error { account_error("the ${p.name()} key is empty or has a character a key cannot have") }
+
+priv fn is_key(key: str) -> bool {
+    for i in 0..key.len() {
+        if key.byte(i) < ' ' || key.byte(i) > 126 { return false }
+    }
+    !key.trim().is_empty()
+}
+
+/// Whether an address is in the message twice, which some providers refuse.
+priv fn has_repeats(m: mail.Message) -> bool {
+    m.to.len() + m.cc.len() + m.bcc.len() > 1 && {
+        let kept = each_address_once(m)
+        kept.0.len() + kept.1.len() + kept.2.len() < m.to.len() + m.cc.len() + m.bcc.len()
+    }
+}
+
+/// `m` with each address where it comes first: `to`, then `cc`, then `bcc`.
+priv fn each_once(m: mail.Message) -> mail.Message {
+    let out = m.clone()
+    let (to, cc, bcc) = each_address_once(m)
+    out.to = to
+    out.cc = cc
+    out.bcc = bcc
+    out
+}
+
+priv fn each_address_once(m: mail.Message) -> (Vec<mail.Address>, Vec<mail.Address>, Vec<mail.Address>) {
+    let seen = Set.new<str>()
+    let to = [a.clone() for a in m.to if seen.insert(a.email.lower())]
+    let cc = [a.clone() for a in m.cc if seen.insert(a.email.lower())]
+    let bcc = [a.clone() for a in m.bcc if seen.insert(a.email.lower())]
+    (to, cc, bcc)
 }
 
 priv fn random_name() -> str needs { std.sys.Random } fails { mail.Error } {
@@ -45,8 +114,7 @@ priv fn random_name() -> str needs { std.sys.Random } fails { mail.Error } {
 priv fn request_for(p: Provider, m: mail.Message, unique: str, now: std.time.Timestamp) -> http.ClientRequest fails { mail.Error } {
     let body = body_for(p.kind, m, unique, now)?
     try { with_login(p, m, body, now)?.with_header("Accept", "application/json")? } catch {
-        // The bad value is a key, so it stays out of the message.
-        _ => fail mail.Error.Rejected { status: 0, detail: "the ${p.name()} key is empty or has a character a key cannot have" }
+        _ => fail bad_key(p)
     }
 }
 
@@ -65,9 +133,8 @@ priv fn body_for(kind: Kind, m: mail.Message, unique: str, now: std.time.Timesta
         .Cloudflare => cloudflare_body(m)
         .Gmail | .Graph => {
             let mime = mail.encode_for_submission(m, unique, now)?
-            let raw = std.enc.base64_str(mime.view_of(), .Standard)
-            if kind is .Graph { raw } else {
-                json({ mut w => field(mut w, "raw", raw.replace("+", "-").replace("/", "_").replace("=", "")) })
+            if kind is .Graph { std.enc.base64_str(mime.view_of(), .Standard) } else {
+                json({ mut w => field(mut w, "raw", std.enc.base64_str(mime.view_of(), .UrlNoPad)) })
             }
         }
         .Smtp2go => smtp2go_body(m)
@@ -79,20 +146,17 @@ priv fn body_for(kind: Kind, m: mail.Message, unique: str, now: std.time.Timesta
 priv fn with_login(p: Provider, m: mail.Message, body: str, now: std.time.Timestamp) -> http.ClientRequest fails { http.InvalidHeader } {
     let key: view str = p.key.expose()
     match p.kind {
-        .Azure => post(p, "/emails:send?api-version=2023-03-31", body).with_bearer(key)?
+        .Azure => post(p, "/emails:send?api-version=2025-09-01", body).with_bearer(key)?
         .Cloudflare => post(p, "/client/v4/accounts/${p.resource}/email/sending/send", body).with_bearer(key)?
         .Gmail => post(p, "/gmail/v1/users/me/messages/send", body).with_bearer(key)?
         .Graph => post(p, "/v1.0/me/sendMail", body).with_bearer(key)?
         .Brevo => post(p, "/v3/smtp/email", body).with_header("api-key", key)?
         .MailerSend => post(p, "/v1/email", body).with_bearer(key)?
         .Mailjet => post(p, "/v3.1/send", body).with_header("Authorization", basic(key, p.secret.expose()))?
-        .MailPace => post(p, "/api/v1/send", body).with_header("MailPace-Server-Token", key)?
+        .MailPace => with_key(m, post(p, "/api/v1/send", body).with_header("MailPace-Server-Token", key)?)?
         .Mailtrap => post(p, "/api/send", body).with_bearer(key)?
         .Postmark => post(p, "/email", body).with_header("X-Postmark-Server-Token", key)?
-        .Resend => {
-            let r = post(p, "/emails", body).with_bearer(key)?
-            if m.idempotency_key.is_empty() { r } else { r.with_header("Idempotency-Key", m.idempotency_key)? }
-        }
+        .Resend => with_key(m, post(p, "/emails", body).with_bearer(key)?)?
         .SendGrid => post(p, "/v3/mail/send", body).with_bearer(key)?
         .Ses => signed(p, post(p, SES_PATH, body), body, now)?
         .Smtp2go => post(p, "/v3/email/send", body).with_header("X-Smtp2go-Api-Key", key)?
@@ -103,6 +167,10 @@ priv fn with_login(p: Provider, m: mail.Message, body: str, now: std.time.Timest
             post(p, "/v1.1/email", body).with_header("Authorization", value)?
         }
     }
+}
+
+priv fn with_key(m: mail.Message, move r: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+    if m.idempotency_key.is_empty() { r } else { r.with_header("Idempotency-Key", m.idempotency_key)? }
 }
 
 priv fn post(p: Provider, path: str, body: str) -> http.ClientRequest {
@@ -123,12 +191,12 @@ priv fn basic(user: str, password: str) -> str {
 }
 
 /// Sorts a failed exchange by whether the provider can have the message.
-priv fn lost(p: Provider, e: http.ClientError) -> mail.Error {
+priv fn lost(p: Provider, e: http.ClientError, now: std.time.Timestamp) -> mail.Error {
     let name = p.name()
     match e {
         .Response { status, body, headers, .. } => {
             if status >= 200 && status < 300 { return .Unknown("$name accepted the request, but its answer was cut off") }
-            refusal(p, status, body.view_of(), http.ClientResponse { status, headers: headers.clone() }.retry_after_secs())
+            refusal(p, http.ClientResponse { status, headers: headers.clone(), body: body.view_of().to_vec() }, now)
         }
         .Request { kind, .. } => match kind {
             .Connect { .. } => unavailable("could not connect to $name")
@@ -152,13 +220,79 @@ priv fn lost(p: Provider, e: http.ClientError) -> mail.Error {
 priv fn unavailable(detail: str) -> mail.Error { .Unavailable { detail: detail.clone(), retry_after_ms: 0 } }
 
 /// What a status outside 200 to 299 means. A 5xx can come after the message was queued.
-priv fn refusal(p: Provider, status: u16, body: [u8], retry_after_secs: Option<u64>) -> mail.Error {
-    let detail = "${p.name()} answered $status${explained(body)}"
-    if status == 429 {
-        return .Unavailable { detail, retry_after_ms: std.u64.saturating_mul(retry_after_secs ?? 0, 1000) }
-    }
+priv fn refusal(p: Provider, r: http.ClientResponse, now: std.time.Timestamp) -> mail.Error {
+    let status = r.status
+    // The client says 0 when it could not read the answer, and the request was out by then.
+    if status < 200 { return unclear(p) }
+    if known(p, r) is .Some(e) { return e }
+    let detail = "${p.name()} answered $status${explained(r.bytes())}"
+    if status == 429 { return .Unavailable { detail, retry_after_ms: wait_ms(p, r, now) } }
     if status >= 500 || status == 408 || status == 409 { return .Unknown(detail) }
+    // Only 307 and 308 promise that the request was not acted on.
+    if status < 400 && status != 307 && status != 308 { return .Unknown(detail) }
     .Rejected { status, detail }
+}
+
+/// The answers whose status alone would be read wrong.
+priv fn known(p: Provider, r: http.ClientResponse) -> Option<mail.Error> {
+    let v = std.json.Value.parse_bytes(r.bytes()) ?? .Null
+    let name = p.name()
+    let later: mail.Error = .Unavailable { detail: "$name answered ${r.status}${explained(r.bytes())}", retry_after_ms: 0 }
+    // Not `Rejected`, because a backup would then write to people who opted out or complained.
+    let blocked: mail.Error = .Invalid { field: "to", reason: "$name blocks this recipient or sender" }
+    match p.kind {
+        .Brevo => {
+            let code = string_at(v, "code")
+            if code == "duplicate_parameter" || code == "duplicate_request" {
+                return .Some(.Unknown("brevo already took a message with this idempotency key"))
+            }
+        }
+        .Cloudflare => for code in inside(v, "errors", "code") {
+            if code == "10205" { return .Some(blocked) }
+            if code == "10206" { return .Some(later) }
+        }
+        .Gmail => if v.get_view("error") is .Some(error) {
+            for reason in inside(error, "errors", "reason") {
+                if reason == "rateLimitExceeded" || reason == "userRateLimitExceeded" || reason == "dailyLimitExceeded" { return .Some(later) }
+            }
+        }
+        .MailerSend => if r.status == 421 { return .Some(later) }
+        .MailPace => if v.get_view("errors") is .Some(errors) {
+            if errors.get_view("to") is .Some(to) && to.at_view(0) is .Some(first) {
+                if (first.as_str() ?? "").contains("blocked address") { return .Some(blocked) }
+            }
+        }
+        .Postmark => {
+            let code = string_at(v, "ErrorCode")
+            if code == "406" { return .Some(blocked) }
+            if code == "100" && r.status == 503 { return .Some(later) }
+        }
+        .Ses => {
+            let kind = r.header("x-amzn-ErrorType") ?? string_at(v, "__type")
+            if kind.contains("Throttling") { return .Some(later) }
+        }
+        _ => ()
+    }
+    .None
+}
+
+/// The `key` of each object in the array at `list`.
+priv fn inside(v: std.json.Value, list: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(found) = v.get_view(list) else { return out }
+    while found.at_view(out.len()) is .Some(one) { out.push(string_at(one, key)) }
+    out
+}
+
+/// How long the provider asks to wait, or 0. Not all of them use `Retry-After`.
+priv fn wait_ms(p: Provider, r: http.ClientResponse, now: std.time.Timestamp) -> u64 {
+    let seconds = r.retry_after_secs() ?? match p.kind {
+        .Brevo => std.num.parse_u64(r.header("x-sib-ratelimit-reset") ?? "") ?? 0
+        // The time when the limit ends.
+        .SendGrid => std.u64.saturating_sub(std.num.parse_u64(r.header("X-RateLimit-Reset") ?? "") ?? 0, std.num.max<i64>(seconds(now), 0).to_u64())
+        _ => 0
+    }
+    std.u64.saturating_mul(seconds, 1000)
 }
 
 /// The provider's own words, shortened.
@@ -187,8 +321,8 @@ priv fn said_in(v: std.json.Value) -> Option<str> {
     .None
 }
 
-priv fn read_answer(p: Provider, r: http.ClientResponse) -> mail.Receipt fails { mail.Error } {
-    if !r.is_ok() { fail refusal(p, r.status, r.bytes(), r.retry_after_secs()) }
+priv fn read_answer(p: Provider, r: http.ClientResponse, now: std.time.Timestamp) -> mail.Receipt fails { mail.Error } {
+    if !r.is_ok() { fail refusal(p, r, now) }
     let v = std.json.Value.parse_bytes(r.bytes()) ?? .Null
     let id: str = match p.kind {
         .Graph => {
@@ -282,6 +416,7 @@ priv fn read_answer(p: Provider, r: http.ClientResponse) -> mail.Receipt fails {
 }
 
 priv fn refused_inside(p: Provider, r: http.ClientResponse) -> mail.Error {
+    if known(p, r) is .Some(e) { return e }
     .Rejected { status: r.status, detail: "${p.name()} refused it${explained(r.bytes())}" }
 }
 

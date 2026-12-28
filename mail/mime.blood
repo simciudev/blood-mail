@@ -7,7 +7,7 @@ priv const MAX_LINE: u64 = 998
 /// Writes `m` as the bytes SMTP carries: ASCII, CRLF line ends, no line over 998.
 ///
 /// `unique` names this message in `Message-ID` and in the part boundaries, so pass fresh random
-/// letters and digits each time. `bcc` recipients are never written, and neither are `tags`.
+/// letters and digits each time, at most 64. `bcc` recipients are never written, and neither are `tags`.
 pub fn encode(m: Message, unique: str, date: std.time.Timestamp) -> Vec<u8> fails { Error } {
     encode_message(m, unique, date, false)?
 }
@@ -20,6 +20,10 @@ pub fn encode_for_submission(m: Message, unique: str, date: std.time.Timestamp) 
 
 priv fn encode_message(m: Message, unique: str, date: std.time.Timestamp, include_bcc: bool) -> Vec<u8> fails { Error } {
     check(m)?
+    // It goes into the headers as it is.
+    if unique.is_empty() || unique.len() > 64 || !is_word(unique) {
+        fail invalid("unique", "has something other than 1 to 64 letters and digits")
+    }
     let out = std.bytes.Bytes.new()
     put(mut out, "Date: ${rfc5322_date(date)}")
     put_addresses(mut out, "From", [m.from.clone()])
@@ -27,9 +31,9 @@ priv fn encode_message(m: Message, unique: str, date: std.time.Timestamp, includ
     put_addresses(mut out, "Cc", m.cc)
     if include_bcc { put_addresses(mut out, "Bcc", m.bcc) }
     put_addresses(mut out, "Reply-To", m.reply_to)
-    put_text_header(mut out, "Subject", m.subject)?
+    put_text_header(mut out, "Subject", m.subject, true)
     put(mut out, "Message-ID: ${message_id(m, unique)}")
-    for h in m.headers { put_text_header(mut out, h.name, h.value)? }
+    for h in m.headers { put_text_header(mut out, h.name, h.value, false) }
     put(mut out, "MIME-Version: 1.0")
     put_mixed(mut out, m, unique)
     std.bytes.Bytes.into_vec(move out)
@@ -60,8 +64,7 @@ priv fn put(mut out: std.bytes.Bytes, line: str) {
 // levels a message does not need.
 
 priv fn put_mixed(mut out: std.bytes.Bytes, m: Message, unique: str) {
-    let files = [a.clone() for a in m.attachments if !shown_inline(m, a)]
-    if files.is_empty() {
+    if !has_part(m, false) {
         put_related(mut out, m, unique)
         return
     }
@@ -69,7 +72,8 @@ priv fn put_mixed(mut out: std.bytes.Bytes, m: Message, unique: str) {
     put_multipart(mut out, "mixed", mark)
     put(mut out, "--$mark")
     put_related(mut out, m, unique)
-    for file in files {
+    for file in m.attachments {
+        if shown_inline(m, file) { continue }
         put(mut out, "--$mark")
         put_attachment(mut out, file, "attachment")
     }
@@ -79,9 +83,16 @@ priv fn put_mixed(mut out: std.bytes.Bytes, m: Message, unique: str) {
 /// A picture needs HTML to be shown in. Without it, it travels as a plain file.
 priv fn shown_inline(m: Message, a: Attachment) -> bool { a.is_inline() && !m.html.is_empty() }
 
+/// Whether an attachment is shown in the HTML, or for `inline: false` whether one is not.
+priv fn has_part(m: Message, inline: bool) -> bool {
+    for a in m.attachments {
+        if shown_inline(m, a) == inline { return true }
+    }
+    false
+}
+
 priv fn put_related(mut out: std.bytes.Bytes, m: Message, unique: str) {
-    let pictures = [a.clone() for a in m.attachments if shown_inline(m, a)]
-    if pictures.is_empty() {
+    if !has_part(m, true) {
         put_alternative(mut out, m, unique)
         return
     }
@@ -89,7 +100,8 @@ priv fn put_related(mut out: std.bytes.Bytes, m: Message, unique: str) {
     put_multipart(mut out, "related", mark)
     put(mut out, "--$mark")
     put_alternative(mut out, m, unique)
-    for picture in pictures {
+    for picture in m.attachments {
+        if !shown_inline(m, picture) { continue }
         put(mut out, "--$mark")
         put_attachment(mut out, picture, "inline")
     }
@@ -230,23 +242,37 @@ priv fn put_addresses(mut out: std.bytes.Bytes, name: str, list: Vec<Address>) {
 }
 
 /// A header of free text: as it is when it is short ASCII, folded at spaces when it is long, and
-/// in RFC 2047 words when it is not ASCII.
-priv fn put_text_header(mut out: std.bytes.Bytes, name: str, value: str) fails { Error } {
+/// in RFC 2047 words when it is not ASCII or cannot be folded.
+///
+/// `shown` is for text a person reads, where `=?` must not pass for such a word. A machine reads
+/// the other headers, and a link in one can have `=?` in it.
+priv fn put_text_header(mut out: std.bytes.Bytes, name: str, value: str, shown: bool) {
     out.push_str(name)
     out.push_str(": ")
-    if !is_ascii(value) || value.contains("=?") {
-        push_encoded_words(mut out, value, name.len() + 2)
+    let from = out.len()
+    let column = name.len() + 2
+    if is_ascii(value) && !(shown && value.contains("=?")) && put_folded(mut out, value, column) {
         out.push_str("\r\n")
         return
     }
-    let column = name.len() + 2
+    out.truncate(from)
+    push_encoded_words(mut out, value, column)
+    out.push_str("\r\n")
+}
+
+/// Writes `value` folded at its spaces, or says that a line came out too long.
+priv fn put_folded(mut out: std.bytes.Bytes, value: str, from: u64) -> bool {
+    let column = from
     let words = value.split(" ")
+    let last: u64 = 0
+    for i in 0..words.len() {
+        if !words[i].is_empty() { last = i }
+    }
     for i in 0..words.len() {
         let word = words[i]
-        if word.len() + 1 > MAX_LINE - name.len() - 2 { fail invalid("headers", "has a word in $name too long for a line") }
         if i > 0 {
             // A folded line must not be only spaces, so an empty word never starts one.
-            if column + 1 + word.len() > 76 && !word.is_empty() && !rest_is_empty(words, i) {
+            if column + 1 + word.len() > 76 && !word.is_empty() && i <= last {
                 out.push_str("\r\n ")
                 column = 1
             } else {
@@ -256,13 +282,7 @@ priv fn put_text_header(mut out: std.bytes.Bytes, name: str, value: str) fails {
         }
         out.push_str(word)
         column += word.len()
-    }
-    out.push_str("\r\n")
-}
-
-priv fn rest_is_empty(words: Vec<str>, from: u64) -> bool {
-    for i in from..words.len() {
-        if !words[i].is_empty() { return false }
+        if column > MAX_LINE { return false }
     }
     true
 }
@@ -291,6 +311,13 @@ priv fn is_ascii(s: str) -> bool {
 }
 
 priv fn is_alphanumeric(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+priv fn is_word(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_alphanumeric(s.byte(i)) { return false }
+    }
+    true
+}
 
 priv fn hex_pair(c: u8) -> str {
     let digits = "0123456789ABCDEF"

@@ -19,6 +19,7 @@ fn script(c: Config, move e: Option<Envelope>, replies: Vec<str>) -> Vec<str> {
                     said.push("[TLS]")
                     said.push((std.text.from_utf8(secured(mut t)) ?? "?").replace("\r\n", "|"))
                 }
+                .Ok(.More) => said.push("[wait]")
                 .Ok(.Done(words)) => said.push("[OK $words]")
                 .Err(.Rejected { status, .. }) => said.push("[NO rejected $status]")
                 .Err(.Unavailable { .. }) => said.push("[NO unavailable]")
@@ -119,4 +120,63 @@ test "refuses what SMTP cannot do" {
     let m = mail.Message.new("a@b.co", "c@d.co", "Hi").with_text("x")
     assert (try check(m)) is .Ok(_)
     assert (try check(m.with_tag("a", "b"))) is .Err(.Invalid { .. })
+}
+
+test "sends the sender and recipients together when the server pipelines" {
+    let said = script(server("mx.acme.com"), .Some(envelope(["a@b.co", "c@d.co"])), [
+        "220 hi\r\n", "250-mx\r\n250 PIPELINING\r\n", "250 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued 7\r\n"])
+    assert said == ["EHLO [127.0.0.1]|", "MAIL FROM:<hi@acme.com>|RCPT TO:<a@b.co>|RCPT TO:<c@d.co>|", "[wait]", "[wait]", "DATA|", "Subject: Hi||Hello|.|", "[OK queued 7]"]
+}
+
+test "one refused recipient stops a pipelined message before DATA" {
+    let said = script(server("mx.acme.com"), .Some(envelope(["a@b.co", "c@d.co"])), ["220 hi\r\n", "250-mx\r\n250 PIPELINING\r\n", "250 ok\r\n", "250 ok\r\n", "550 nobody\r\n"])
+    assert said[4] == "[NO rejected 550]"
+}
+
+test "any yes after the message is a yes" {
+    let before: Vec<str> = ["220 hi\r\n", "250 mx\r\n", "250 ok\r\n", "252 maybe\r\n", "354 go\r\n"]
+    for (answer, want) in [("251 ok\r\n", "[OK ok]"), ("200 ok\r\n", "[OK ok]"), ("354 what\r\n", "[NO other]"), ("451 later\r\n", "[NO unavailable]"), ("554 spam\r\n", "[NO rejected 554]")] {
+        let replies = before.clone()
+        replies.push(answer.clone())
+        assert script(server("mx.acme.com"), .Some(envelope(["a@b.co"])), replies)[5] == want
+    }
+}
+
+test "a reply with two codes is not a reply" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_bytes(b"550-no\r\n250 ok\r\n")
+    assert (try take_reply(mut buffer)) is .Err(.Unavailable { .. })
+}
+
+test "starts afresh only when the message did not go" {
+    let t = talk(server("mx.acme.com"), .Some(envelope(["a@b.co"])))
+    for (stage, broke, want) in [(Stage.From, false, true), (Stage.From, true, true), (Stage.To { sent: 1 }, false, false), (Stage.To { sent: 1 }, true, true), (Stage.Data, true, true), (Stage.Answer, true, false), (Stage.Answer, false, false)] {
+        t.stage = stage
+        t.broke = broke
+        assert may_start_afresh(t) == want
+    }
+}
+
+test "refuses settings that cannot work" {
+    assert (try check_config(server("mx.acme.com"))) is .Ok(_)
+    assert (try check_config(server("::1").with_port(2525))) is .Ok(_)
+    for bad in [server("smtps://mx.acme.com"), server("mx.acme.com:465"), server("a@evil.com"), server("mx.acme.com").with_port(0), server("mx.acme.com").with_timeout_ms(0), server("mx.acme.com").with_login("", "secret")] {
+        let .Err(e) = try check_config(bad) else { assert false }
+        assert e is .Rejected { .. }
+        assert !"$e".contains("secret")
+    }
+    assert server("mx.acme.com").with_port(2525).with_starttls().port == 2525
+    assert server("mx.acme.com").with_starttls().port == 587
+    assert server("mx.acme.com").with_port(2525).with_starttls(26).port == 26
+}
+
+test "security: a server cannot run commands through a login or a reply" {
+    // The login travels as base64, so a line break in it is only data.
+    let c = server("mx.acme.com").with_login("a\r\nRSET", "b\r\nQUIT")
+    let said = script(c, .None, ["220 hi\r\n", "250-mx\r\n250 AUTH PLAIN\r\n"])
+    assert said[1].split("|").len() == 2 && !said[1].contains("RSET")
+    assert (try check_config(server("mx.acme.com\r\nRSET"))) is .Err(_)
+    let hello = server("mx.acme.com")
+    hello.hello = "x\r\nMAIL FROM:<spy@evil.com>"
+    assert (try check_config(hello)) is .Err(_)
 }

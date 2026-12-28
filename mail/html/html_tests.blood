@@ -153,3 +153,82 @@ test "dark colors reach Outlook in a style sheet of their own" {
     assert sheets[2].contains("[data-ogsc] .m-text{color:#abcdef!important;}")
     assert sheets[2].contains("[data-ogsb] .m-page{background:#131315!important;}")
 }
+
+test "security: a link cannot run code, however the tag is written" {
+    let ways = [
+        "<a/href=\"{{u}}\">x</a>",
+        "<a title=it's href=\"{{u}}\">x</a>",
+        "<a title=\"x\"href=\"{{u}}\">x</a>",
+        "<a href\n=\n\"{{u}}\">x</a>",
+        "<a href=\" {{u}}\">x</a>",
+        "<a xlink:href='{{u}}'>x</a>",
+        "<form action=\"{{u}}\"></form>",
+        "<img/src=\"{{u}}\">",
+    ]
+    for source in ways {
+        for bad_url in ["javascript:alert(1)", "JavaScript:alert(1)", " javascript:alert(1)", "java\nscript:alert(1)", "vbscript:x", "data:text/html,x", "//evil.com"] {
+            assert reason(source, [("u", bad_url.clone())]).contains("needs a whole")
+        }
+        assert reason(source, [("u", "https://a.co/?x=1")]) == "ok"
+    }
+}
+
+test "security: refuses attributes that load or run something" {
+    let ways = [
+        "<img/onerror=\"{{u}}\">",
+        "<p ONCLICK = '{{u}}'>x</p>",
+        "<object data=\"{{u}}\"></object>",
+        "<iframe srcdoc=\"{{u}}\"></iframe>",
+        "<img srcset=\"{{u}}\">",
+        "<meta http-equiv=\"refresh\" content=\"{{u}}\">",
+        "<meta content=\"{{u}}\" http-equiv=refresh>",
+        "<a href=\"javascript:go('{{u}}')\">x</a>",
+        "<a href=\"java&#115;cript:go('{{u}}')\">x</a>",
+        "<a href=\"data:text/html,{{u}}\">x</a>",
+        "<{{u}}>",
+        "</{{u}}>",
+        "<{{{u}}}>",
+        "<p x{{u}}=\"1\">x</p>",
+        "<style>p{color:{{u}}}</style>",
+        "<style>{{u}}</style>",
+    ]
+    for source in ways { assert (try Template.parse(source)) is .Err(.Invalid { .. }) }
+    assert (try Template.parse("<meta itemprop=\"name\" content=\"{{u}}\">")) is .Ok(_)
+}
+
+test "security: a value cannot change the host of a link" {
+    for source in ["<a href=\"https://acme.com{{x}}\">x</a>", "<a href=\"https://{{sub}}.acme{{x}}\">x</a>", "<a href='{{base}}{{x}}'>x</a>"] {
+        for bad_host in [".evil.com", "@evil.com", ":1@evil.com", "/x"] {
+            let values: Vec<(str, str)> = [("x", bad_host.clone())]
+            if source.contains("sub") { values.push(("sub", "www")) }
+            if source.contains("base") { values.push(("base", "https://acme.com")) }
+            assert reason(source, values).contains("part of a host name")
+        }
+    }
+    assert html_of("<a href='{{base}}{{x}}'>x</a>", [("base", "https://acme.com/t/"), ("x", "a.b_c")])? == "<a href='https://acme.com/t/a.b_c'>x</a>"
+    assert html_of("<a href=\"https://{{host}}/{{x}}\">x</a>", [("host", "shop.acme.com"), ("x", "a/b")])? == "<a href=\"https://shop.acme.com/a%2Fb\">x</a>"
+}
+
+test "security: a hostile value stays inside its attribute" (seed: u64, mut t: std.Tape) {
+    let parts = ["\"", "'", ">", "<", "&", "&quot;", " onclick=x", "javascript:", "\n", "\\", "/", "?", "ż", "\0"]
+    let value: str = "https://a.co/"
+    for _ in 0..t.pick(12) { value.push(parts[t.pick(parts.len())]) }
+    for (source, quote) in [("<a href=\"{{x}}\" title=\"{{x}}\">", "\""), ("<a href='{{x}}' title='{{x}}'>", "'")] {
+        let got = html_of(source, [("x", value.clone())]) ?? continue
+        assert got.split(quote).len() == 5
+        assert got.split(">").len() == 2 && got.split("<").len() == 2
+    }
+}
+
+test "a lone < is text" {
+    assert to_text("<p>I <3 you, don't stop</p><p>1 < 2</p>") == "I <3 you, don't stop\n\n1 < 2"
+    assert html_of("<p>I <3 {{u}}</p>", [("u", "you")])? == "<p>I <3 you</p>"
+    assert to_text("<head><title>T</title><p>Hi</p>") == "Hi"
+    assert to_text("<a title=it's href='https://a.co'>there</a> now") == "there (https://a.co) now"
+}
+
+test "refuses a theme that would break the page" {
+    for theme in [Theme { width: 0 }, Theme { font: " " }, Theme { font: "'Segoe UI, Arial" }] {
+        assert (try page([text("x")], theme: theme.clone())) is .Err(.Invalid { field: "theme", .. })
+    }
+}

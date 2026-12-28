@@ -55,7 +55,7 @@ pub fn main() fails { mail.Error, std.sys.IoError, std.Malformed } {
         if !setting("SMTP_HOST").is_empty() {
             provide { mail.smtp.Smtp(smtp_config()?) } { send_welcome(message)? }
         } else if !key.is_empty() {
-            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), mail.api.Api(mail.api.resend(key)) } {
+            provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, mail.api.Api(mail.api.resend(key)) } {
                 send_welcome(message)?
             }
         } else {

@@ -107,9 +107,9 @@ pub fn Provider.with_session_token(move p: Provider, token: str) -> Provider {
     p
 }
 
-/// Another server for the same API: a region, or a sandbox. No `/` at the end.
+/// Another server for the same API: a region, or a sandbox.
 pub fn Provider.with_base_url(move p: Provider, url: str) -> Provider {
-    p.base = url.clone()
+    p.base = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
     p
 }
 
@@ -152,25 +152,41 @@ pub struct Support {
     pub inline_images: bool = true
     /// Sending twice with one `idempotency_key` delivers once.
     pub idempotency: bool = false
+    /// Most addresses in `to`, `cc` and `bcc` together.
+    pub recipients: u64 = std.u64.MAX
+    pub to: u64 = std.u64.MAX
+    pub cc: u64 = std.u64.MAX
+    pub bcc: u64 = std.u64.MAX
+    /// Most bytes of text, HTML and files. Where a provider counts them after encoding, this is
+    /// what fits before it.
+    pub bytes: u64 = std.u64.MAX
+    /// How far ahead `send_at` can be.
+    pub hours_ahead: u32 = std.u32.MAX
 }
+
+priv const MB: u64 = 1_048_576
 
 pub fn Provider.support(p: Provider) -> Support {
     let many = std.u64.MAX
     match p.kind {
-        .Azure => Support { reply_to: many, inline_images: false }
-        .Cloudflare => Support {}
-        .Gmail | .Graph => Support { reply_to: many }
-        .Brevo => Support { tags: many, send_at: true, inline_images: false }
-        .MailerSend => Support { tags: 5, send_at: true }
-        .Mailjet => Support { tags: 1 }
-        .MailPace => Support { headers: false, tags: many }
-        .Mailtrap => Support { tags: 1 }
-        .Postmark => Support { reply_to: many, tags: 1 }
-        .Resend => Support { reply_to: many, tags: many, send_at: true, idempotency: true }
-        .SendGrid => Support { tags: 10, send_at: true }
-        .Ses => Support { reply_to: many, tags: 50 }
-        .Smtp2go => Support { send_at: true }
-        .ZeptoMail => Support { reply_to: many }
+        // Its 10 MB are for the whole request, where files take a third more.
+        .Azure => Support { reply_to: many, recipients: 50, bytes: 15 * MB / 2 }
+        .Cloudflare => Support { recipients: 50, bytes: 25 * MB }
+        .Gmail => Support { reply_to: many }
+        // Its docs do not say that hidden recipients in a MIME message get it. Files are encoded
+        // twice, and a request can have 4 MB.
+        .Graph => Support { reply_to: many, bcc: 0, bytes: 9 * MB / 4 }
+        .Brevo => Support { tags: many, send_at: true, inline_images: false, idempotency: true, hours_ahead: 72 }
+        .MailerSend => Support { tags: 5, send_at: true, to: 50, cc: 10, bcc: 10, bytes: 25 * MB, hours_ahead: 72 }
+        .Mailjet => Support { tags: 1, bytes: 15 * MB }
+        .MailPace => Support { headers: false, tags: many, idempotency: true, to: 50, bytes: 30 * MB }
+        .Mailtrap => Support { tags: 1, to: 1000, cc: 1000, bcc: 1000, bytes: 10 * MB }
+        .Postmark => Support { reply_to: many, tags: 1, recipients: 50, bytes: 10 * MB }
+        .Resend => Support { reply_to: many, tags: 75, send_at: true, idempotency: true, to: 50, bytes: 30 * MB, hours_ahead: 720 }
+        .SendGrid => Support { tags: 10, send_at: true, recipients: 1000, bytes: 30 * MB, hours_ahead: 72 }
+        .Ses => Support { reply_to: many, tags: 50, recipients: 50, bytes: 30 * MB }
+        .Smtp2go => Support { send_at: true, to: 100, cc: 100, bcc: 100, bytes: 50 * MB, hours_ahead: 72 }
+        .ZeptoMail => Support { reply_to: many, to: 500, cc: 500, bcc: 500, bytes: 15 * MB }
     }
 }
 
@@ -192,6 +208,18 @@ pub fn Provider.check(p: Provider, m: mail.Message) fails { mail.Error } {
     if m.reply_to.len() > s.reply_to { fail refused("reply_to", "can hold ${s.reply_to} address at $name") }
     if !m.headers.is_empty() && !s.headers { fail refused("headers", "cannot be sent by $name") }
     if m.tags.len() > s.tags { fail refused("tags", "can hold ${s.tags} at $name") }
+    check_tags(p, m)?
+    if s.bcc == 0 && !m.bcc.is_empty() { fail refused("bcc", "cannot be sent safely by $name") }
+    for (field, count, most) in [("to", m.to.len(), s.to), ("cc", m.cc.len(), s.cc), ("bcc", m.bcc.len(), s.bcc)] {
+        if count > most { fail refused(field, "can hold $most addresses at $name") }
+    }
+    if m.to.len() + m.cc.len() + m.bcc.len() > s.recipients {
+        fail refused("to", "can hold ${s.recipients} addresses at $name, together with cc and bcc")
+    }
+    let bytes = m.text.len() + m.html.len()
+    for a in m.attachments { bytes += a.data.len() }
+    if bytes > s.bytes { fail refused("attachments", "make the message $bytes bytes, and $name takes ${s.bytes}") }
+    if p.kind is .MailPace && m.idempotency_key.len() > 255 { fail refused("idempotency_key", "can hold 255 characters at $name") }
     if m.send_at.is_some() && !s.send_at { fail refused("send_at", "cannot be done by $name") }
     if !s.inline_images {
         for a in m.attachments {
@@ -207,6 +235,41 @@ pub fn Provider.check(p: Provider, m: mail.Message) fails { mail.Error } {
                 }
             }
         }
+    }
+}
+
+/// Tags that the provider would refuse with the whole message.
+priv fn check_tags(p: Provider, m: mail.Message) fails { mail.Error } {
+    let name = p.name()
+    let most: u64 = match p.kind {
+        .Resend | .Ses => 256
+        .SendGrid | .Mailtrap => 255
+        .MailerSend => 191
+        _ => return
+    }
+    let strict = p.kind is .Resend | .Ses
+    for t in m.tags {
+        for word in [t.name.clone(), t.value.clone()] {
+            if word.len() > most { fail refused("tags", "can hold $most characters at $name") }
+            for i in 0..word.len() {
+                let c = word.byte(i)
+                if strict && !std.text.is_ascii_alnum(c) && c != '_' && c != '-' {
+                    fail refused("tags", "can hold only letters, digits, _ and - at $name")
+                }
+                if p.kind is .SendGrid && c > 126 { fail refused("tags", "can hold only ASCII at $name") }
+            }
+        }
+    }
+}
+
+/// Refuses a time the provider would refuse, or take as now.
+priv fn check_time(p: Provider, m: mail.Message, now: std.time.Timestamp) fails { mail.Error } {
+    let .Some(at) = m.send_at else { return }
+    // A little late is fine: the message may have waited for a retry.
+    if seconds(at) < seconds(now) - 86_400 { fail refused("send_at", "is more than a day in the past") }
+    let hours = p.support().hours_ahead
+    if hours < 100_000 && seconds(at) - seconds(now) > hours.to_i64() * 3600 {
+        fail refused("send_at", "can be at most $hours hours ahead at ${p.name()}")
     }
 }
 

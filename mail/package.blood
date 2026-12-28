@@ -1,6 +1,6 @@
 /// Messages, validation, MIME encoding and the `Mailer` service. No network access.
 Package {
     name: "mail"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock]
 }
