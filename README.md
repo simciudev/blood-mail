@@ -2,6 +2,8 @@
 
 # blood-mail
 
+[![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
+
 Email for [Blood](https://github.com/anomalyco/blood). Write a message once, then send it through any of 15 providers or your own SMTP server.
 
 [For agents](#for-agents) · [Providers](#providers) · [Quick start](#quick-start) · [HTML](#html) · [SMTP](#smtp) · [Errors](#errors) · [Speed](#speed) · [Security](#security) · [Testing](#testing)
